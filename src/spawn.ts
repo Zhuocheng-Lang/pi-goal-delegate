@@ -29,6 +29,18 @@ export function delegateRoot(): string {
 	return process.env.PI_DELEGATE_HOME ?? join(agentDir(), "delegate");
 }
 
+/**
+ * Run ids are `dl_<time36>_<random hex>`. Anything else is not a record this
+ * extension created, and it is never allowed to name a path: a run id arrives
+ * from the model (`delegate_await`) and from a command line, so a value like
+ * `../../etc` must be rejected before it is joined to the record root.
+ */
+const RUN_ID = /^dl_[a-z0-9]+_[a-z0-9]+$/u;
+
+export function isRunId(value: string): boolean {
+	return RUN_ID.test(value);
+}
+
 export interface RunPaths {
 	dir: string;
 	spec: string;
@@ -44,6 +56,7 @@ export interface RunPaths {
 }
 
 export function runPaths(runId: string): RunPaths {
+	if (!isRunId(runId)) throw new Error(`Not a run id: ${runId}`);
 	const dir = join(delegateRoot(), runId);
 	return {
 		dir,
@@ -60,19 +73,32 @@ export function runPaths(runId: string): RunPaths {
 	};
 }
 
+/**
+ * Create the run directory, private to this user.
+ *
+ * The record holds the goal, the context note, the child's full event log and
+ * its stderr. On a shared machine that is the user's own source code, so the
+ * directory is 0700 and every record inside it is 0600.
+ */
 export function ensureRunDir(paths: RunPaths): void {
-	mkdirSync(paths.dir, { recursive: true });
+	mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
 }
 
 /** Write-temp-then-rename: a reader never observes a half-written record. */
 export function writeJsonAtomic(path: string, value: unknown): void {
 	const temporary = `${path}.${process.pid}.tmp`;
 	try {
-		writeFileSync(temporary, JSON.stringify(value, null, 2));
+		writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
 		renameSync(temporary, path);
 	} catch {
 		// A record we cannot write is a degraded run, not a crashed Pi.
 	}
+}
+
+/** Read a record for one run id. An id that is not ours names no path. */
+export function readRunJson<T>(runId: string, name: string): T | undefined {
+	if (!isRunId(runId)) return undefined;
+	return readJson<T>(join(delegateRoot(), runId, name));
 }
 
 export function readJson<T>(path: string): T | undefined {
@@ -154,6 +180,33 @@ export interface SpawnRequest {
  * instead of failing closed with "no interactive UI". An inherited value wins:
  * that is how a chain of delegations relays through the middle hop.
  */
+/**
+ * Name the variables a child must not see.
+ *
+ * The child runs with this process's authority, so it inherits the environment
+ * by default: a provider key in the environment is how it authenticates, and
+ * stripping the environment would break that. A caller that delegates work over
+ * content it does not control names what it wants withheld instead:
+ * `PI_DELEGATE_ENV_DROP=AWS_SECRET_ACCESS_KEY,GITHUB_TOKEN`.
+ */
+export const ENV_DROP = "PI_DELEGATE_ENV_DROP";
+
+/** The environment a child is started with. */
+export function childEnvironment(
+	overrides: Record<string, string>,
+	env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+	const child: NodeJS.ProcessEnv = { ...env, ...overrides };
+	const drop = env[ENV_DROP];
+	if (drop) {
+		for (const entry of drop.split(",")) {
+			const name = entry.trim();
+			if (name) delete child[name];
+		}
+	}
+	return child;
+}
+
 function childParentMarker(sessionId: string): Record<string, string> {
 	if (process.env.PI_SUBAGENT_PARENT_SESSION) return {};
 	return { PI_SUBAGENT_PARENT_SESSION: sessionId };
@@ -179,13 +232,12 @@ export function spawnSupervisor(request: SpawnRequest): SpawnResult {
 		[SUPERVISOR_PATH, request.paths.dir, String(capBytes), request.watch ? "1" : "0", request.cwd],
 		{
 			cwd: request.cwd,
-			env: {
-				...process.env,
+			env: childEnvironment({
 				[RUN_TAG_ENV]: request.runId,
 				[RUN_DIR_ENV]: request.paths.dir,
 				[SPEC_ENV]: request.paths.spec,
 				...childParentMarker(request.sessionId),
-			},
+			}),
 			detached: true,
 			stdio: request.watch ? ["ignore", "ignore", "ignore", "pipe"] : ["ignore", "ignore", "ignore"],
 			windowsHide: true,

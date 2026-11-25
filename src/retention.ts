@@ -19,7 +19,7 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { identityAlive, type ProcessIdentity } from "./identity.ts";
-import { delegateRoot, readJson } from "./spawn.ts";
+import { delegateRoot, isRunId, readJson } from "./spawn.ts";
 
 const KEEP_ENV = "PI_DELEGATE_MAX_RUNS";
 const AGE_ENV = "PI_DELEGATE_RETENTION_DAYS";
@@ -31,8 +31,6 @@ export const DEFAULT_RETENTION_DAYS = 7;
 /** Newer than this is never removed, whatever the count says. */
 export const MIN_AGE_MS = 10 * 60_000;
 
-/** Run ids are `dl_<time36>_<random hex>`. Anything else is not ours to delete. */
-const RUN_ID = /^dl_[a-z0-9]+_[a-z0-9]+$/u;
 const DAY_MS = 86_400_000;
 
 export interface RetentionPolicy {
@@ -94,7 +92,8 @@ interface MetaShape {
 
 /** True when the directory is a run record this extension may consider. */
 function isRunRecord(root: string, name: string): { dir: string; mtimeMs: number } | undefined {
-	if (!RUN_ID.test(name)) return undefined;
+	// Run ids are `dl_<time36>_<random hex>`. Anything else is not ours to delete.
+	if (!isRunId(name)) return undefined;
 	const dir = join(root, name);
 	try {
 		const stats = lstatSync(dir);
