@@ -242,6 +242,10 @@ else keeps a print-mode process alive for a session-scoped child.
 | `outcome.json` | parent | The sealed outcome, readable after the parent is gone. |
 | `log-cap.json` | supervisor | The cap was reached, and which streams reached it. The process was not touched. |
 
+Each run directory is created `0700` and every record inside it is written
+`0600`. The record holds the goal, the context note, and the child's full output
+on a possibly shared machine, so it is private to the user who started it.
+
 Nothing reads a directory after its outcome is sealed, and records are reclaimed
 automatically. Retention is bounded twice: a record older than
 `PI_DELEGATE_RETENTION_DAYS` (default 7) is removed, and once the count passes
@@ -263,6 +267,7 @@ reads them, and the old extension is retired to
 | `PI_DELEGATE_RETENTION_DAYS` | Age at which a run record is removed. Default 7; 0 disables the age rule. |
 | `PI_DELEGATE_PI_ENTRY` | JavaScript entry for the child, when `process.argv[1]` is not it. |
 | `PI_DELEGATE_PI_COMMAND` | Executable that starts the child, for a launcher that hides its own entry. |
+| `PI_DELEGATE_ENV_DROP` | Comma-separated variable names removed from the child's environment. The child inherits the environment by default, because that is how it authenticates; name what must not travel when the goal covers content you do not control. |
 | `PI_DELEGATE_RUN` / `PI_DELEGATE_DIR` / `PI_DELEGATE_SPEC` | Set by the parent on the supervisor and inherited by the child: the containment tag, the run directory, and the contract path. |
 | `PI_SUBAGENT_PARENT_SESSION` | Set for the child unless one is already present. Names the session that answers forwarded permission asks. |
 
@@ -272,23 +277,32 @@ From the repository root:
 
 ```bash
 pnpm install
-pnpm run typecheck   # tsc --noEmit over src/
+pnpm run typecheck   # tsc --noEmit over src/ and tests/
 pnpm test            # every suite below
+pnpm run test:coverage
 ```
 
 | Suite | Covers |
 |---|---|
-| `tests/delegate.test.mjs` | lifecycle, event folding, containment, claims, adoption, reload |
-| `tests/command.test.mjs` | `/delegate` parsing, prefix resolution, `--isolated`, `--cwd`, bounds |
-| `tests/worker.test.mjs` | the child's circuit breakers, in a real subprocess |
+| `tests/delegate.test.mjs` | lifecycle, event folding, containment, claims, the cancellation grace period, the status footer, reload |
+| `tests/command.test.mjs` | `/delegate` parsing, quoting, prefix resolution, every cancel form, the TUI and print paths |
+| `tests/worker.test.mjs` | the child's circuit breakers and terminal states, in a real subprocess |
+| `tests/events.test.mjs` | the event stream: unknown records, error carriers, the incremental tailer |
 | `tests/isolation.test.mjs` | directory-scoped workspace adoption, per-session registries |
+| `tests/adoption.test.mjs` | re-adoption against a supervisor that is actually running |
+| `tests/failure.test.mjs` | wall-clock deadlines, a supervisor killed from outside, an exit with no verdict |
 | `tests/retention.test.mjs` | age and count pruning, live-run protection |
-| `tests/supervisor.test.mjs` | sealed exit records, controlled exit, log cap |
-| `tests/tool-e2e.test.mjs` | the real loader, tool schemas, completion messages, `/reload` |
+| `tests/supervisor.test.mjs` | sealed exit records, controlled exit, log cap, the owner watch |
+| `tests/tool-e2e.test.mjs` | the real loader, tool schemas, every `delegate_await` and `delegate_cancel` mode, `/reload` |
+| `tests/guard.test.mjs` | the child-side recursion guard, parameter validation, declared bounds |
+
+`tests/support.mjs` holds what every suite needs: temporary directories removed
+when the test ends, the `PI_DELEGATE_*` environment restored after each test, and
+`waitFor` in place of fixed sleeps.
 
 No suite needs a model or a network. The lifecycle suites spawn the fake child in
 `tests/fixtures/fake-pi.mjs`, which emits a real JSON event stream and seals a
-real verdict; the worker suite drives the real `worker.ts` through
+real verdict, and which can also refuse SIGTERM so a grace period is observable; the worker suite drives the real `worker.ts` through
 `tests/fixtures/worker-host.mjs`. The e2e suite loads the extension through Pi's
 own loader and resolves Pi's host packages from an explicit `PI_HOST_MODULES`
 override first, then from the project's own `node_modules`, then from the newest
