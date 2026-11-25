@@ -71,6 +71,49 @@ function errorOf(messages: unknown[]): string | undefined {
 	return undefined;
 }
 
+/** A value this module is willing to compare: JSON, with cycles already cut. */
+type Canonical = string | number | boolean | null | Canonical[] | { [key: string]: Canonical };
+
+/**
+ * Canonical form of a tool call's input.
+ *
+ * Two calls with the same content in a different key order are the same call.
+ * A signature that depends on insertion order would let a loop retry the same
+ * command forever by rewriting its arguments, and JSON.stringify throws on a
+ * circular value that a tool managed to pass.
+ */
+function callSignature(toolName: unknown, input: unknown): string {
+	const seen = new WeakSet<object>();
+	const walk = (value: unknown): Canonical => {
+		if (value === null || value === undefined) return null;
+		if (Array.isArray(value)) return value.map(walk);
+		switch (typeof value) {
+			case "string":
+			case "boolean":
+				return value;
+			case "number":
+				return Number.isFinite(value) ? value : String(value);
+			case "object": {
+				if (seen.has(value)) return "[circular]";
+				seen.add(value);
+				const source = value as Record<string, unknown>;
+				const sorted: Record<string, Canonical> = {};
+				for (const key of Object.keys(source).sort()) sorted[key] = walk(source[key]);
+				return sorted;
+			}
+			default:
+				// Functions, symbols, bigints: name them rather than dropping them,
+				// so two different calls never collapse into one signature.
+				return String(value);
+		}
+	};
+	try {
+		return `${String(toolName ?? "?")}:${JSON.stringify(walk(input ?? {}))}`;
+	} catch {
+		return `${String(toolName ?? "?")}:unserialisable`;
+	}
+}
+
 export default function delegateWorker(pi: ExtensionAPI) {
 	// A hoisted function declaration below cannot rely on the narrowing of an
 	// optional binding, so the checked value is rebound to a required local.
@@ -217,10 +260,13 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			return;
 		}
 		turns += 1;
+		// Only the per-turn counter resets here. The consecutive-error and
+		// repeated-call counters survive a turn boundary on purpose: the usual way
+		// a goal loop gets stuck is one identical failing call per turn, and a
+		// reset at every turn_start would exempt exactly that case. They are
+		// cleared where the condition is actually broken: a successful tool result
+		// clears the error count, and a different call restarts the repeat count.
 		toolCallsThisTurn = 0;
-		consecutiveErrors = 0;
-		lastSignature = "";
-		repeatCount = 0;
 	});
 
 	pi.on("message_end", (event) => {
@@ -253,7 +299,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
 		const call = event as { toolName?: string; input?: unknown };
-		const signature = `${call.toolName ?? "?"}:${JSON.stringify(call.input ?? {})}`;
+		const signature = callSignature(call.toolName, call.input);
 		toolCalls += 1;
 		toolCallsThisTurn += 1;
 		if (signature === lastSignature) repeatCount += 1;
