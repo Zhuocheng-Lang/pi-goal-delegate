@@ -1,0 +1,146 @@
+/**
+ * Retention tests: run records are reclaimed, live runs never are.
+ *
+ * Every delegation leaves a directory behind, and nothing else deletes it. The
+ * policy is bounded by age and by count, and a record that can still produce a
+ * verdict is untouchable.
+ *
+ * Run: node --test tests/
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const here = dirname(fileURLToPath(import.meta.url));
+void here;
+
+const { pruneRunRecords, retentionPolicy, DEFAULT_KEEP_RUNS, DEFAULT_RETENTION_DAYS, MIN_AGE_MS } = await import(
+  "../src/retention.ts"
+);
+const { processIdentity } = await import("../src/identity.ts");
+
+const DAY = 86_400_000;
+
+function freshRoot(name) {
+  return mkdtempSync(join(tmpdir(), "delegate-retention-" + name + "-"));
+}
+
+/**
+ * One record. `ageMs` is written into meta.startedAt, which is the age the
+ * policy reads; `sealed` writes the exit record a finished run leaves.
+ */
+function makeRecord(root, runId, { ageMs = DAY, sealed = true, identity } = {}) {
+  const dir = join(root, runId);
+  mkdirSync(dir, { recursive: true });
+  const meta = {
+    version: 1,
+    runId,
+    scope: "workspace",
+    status: sealed ? "complete" : "running",
+    goal: "a record",
+    cwd: "/tmp",
+    startedAt: Date.now() - ageMs,
+    maxTurns: 1,
+    timeoutMinutes: 1,
+    modelSource: "default",
+    containment: "fence",
+    owner: { pid: 1, sessionId: "s" },
+  };
+  if (identity) meta.identity = identity;
+  writeFileSync(join(dir, "meta.json"), JSON.stringify(meta));
+  if (sealed) writeFileSync(join(dir, "exit.json"), JSON.stringify({ exitCode: 0, signal: null, endedAt: Date.now() }));
+  return dir;
+}
+
+test("retention: a record older than the window is removed", () => {
+  const root = freshRoot("age");
+  makeRecord(root, "dl_old_0001", { ageMs: 30 * DAY });
+  makeRecord(root, "dl_edge_0002", { ageMs: 8 * DAY });
+  makeRecord(root, "dl_recent_0003", { ageMs: 1 * DAY });
+
+  const result = pruneRunRecords({ root, maxAgeDays: 7, keepRuns: 100 });
+  assert.deepEqual(result.removed.sort(), ["dl_edge_0002", "dl_old_0001"]);
+  assert.equal(existsSync(join(root, "dl_recent_0003")), true, "a fresh record stays");
+  assert.equal(result.kept, 1);
+});
+
+test("retention: the count cap keeps the newest records", () => {
+  const root = freshRoot("count");
+  for (let index = 0; index < 5; index += 1) {
+    makeRecord(root, "dl_run_000" + index, { ageMs: (20 - index) * DAY });
+  }
+  const result = pruneRunRecords({ root, maxAgeDays: 0, keepRuns: 2 });
+  assert.equal(result.removed.length, 3);
+  assert.deepEqual(result.removed.sort(), ["dl_run_0000", "dl_run_0001", "dl_run_0002"]);
+  assert.equal(existsSync(join(root, "dl_run_0003")), true);
+  assert.equal(existsSync(join(root, "dl_run_0004")), true, "the newest record is kept");
+});
+
+test("retention: a record whose supervisor is alive is never removed", () => {
+  const root = freshRoot("live");
+  makeRecord(root, "dl_live_0001", { ageMs: 90 * DAY, sealed: false, identity: processIdentity(process.pid) });
+  const result = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 0 });
+  assert.deepEqual(result.removed, [], "an unsealed record with a live supervisor is in flight");
+  assert.deepEqual(result.live, ["dl_live_0001"]);
+  assert.equal(existsSync(join(root, "dl_live_0001")), true);
+});
+
+test("retention: an unsealed record with no provable identity is kept", () => {
+  const root = freshRoot("unproven");
+  makeRecord(root, "dl_unprov_0001", { ageMs: 90 * DAY, sealed: false });
+  const result = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 0 });
+  assert.deepEqual(result.removed, [], "liveness that cannot be proven is not a reason to delete");
+  assert.deepEqual(result.live, ["dl_unprov_0001"]);
+});
+
+test("retention: a run this process still follows is never removed", () => {
+  const root = freshRoot("followed");
+  makeRecord(root, "dl_watched_0001", { ageMs: 90 * DAY, sealed: true });
+  const result = pruneRunRecords({
+    root,
+    maxAgeDays: 1,
+    keepRuns: 0,
+    isLive: (runId) => runId === "dl_watched_0001",
+  });
+  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result.live, ["dl_watched_0001"]);
+});
+
+test("retention: a record younger than the minimum age survives the count cap", () => {
+  const root = freshRoot("minimum");
+  makeRecord(root, "dl_brandne_0001", { ageMs: MIN_AGE_MS - 1000 });
+  const result = pruneRunRecords({ root, maxAgeDays: 0, keepRuns: 0 });
+  assert.deepEqual(result.removed, [], "a start that has not written its verdict is not a leak");
+  assert.equal(result.kept, 1);
+});
+
+test("retention: only run directories are considered", () => {
+  const root = freshRoot("foreign");
+  makeRecord(root, "dl_mine_0001", { ageMs: 30 * DAY });
+  mkdirSync(join(root, "not-a-run"), { recursive: true });
+  writeFileSync(join(root, "dl_file_0001"), "not a directory");
+  const result = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 100 });
+  assert.equal(result.scanned, 1);
+  assert.deepEqual(result.removed, ["dl_mine_0001"]);
+  assert.equal(existsSync(join(root, "not-a-run")), true, "an unrelated directory is not ours to delete");
+  assert.equal(existsSync(join(root, "dl_file_0001")), true, "a file with a run-like name is not a record");
+});
+
+test("retention: a missing root is not an error", () => {
+  const result = pruneRunRecords({ root: join(tmpdir(), "delegate-no-such-root-" + process.pid) });
+  assert.deepEqual(result, { scanned: 0, removed: [], kept: 0, live: [] });
+});
+
+test("retention: the policy reads the environment and ignores nonsense", () => {
+  const defaults = retentionPolicy({});
+  assert.equal(defaults.keepRuns, DEFAULT_KEEP_RUNS);
+  assert.equal(defaults.maxAgeDays, DEFAULT_RETENTION_DAYS);
+  assert.deepEqual(
+    retentionPolicy({ PI_DELEGATE_MAX_RUNS: "3", PI_DELEGATE_RETENTION_DAYS: "0" }),
+    { keepRuns: 3, maxAgeDays: 0 },
+  );
+  assert.deepEqual(retentionPolicy({ PI_DELEGATE_MAX_RUNS: "many", PI_DELEGATE_RETENTION_DAYS: "-2" }), defaults);
+});
