@@ -1,0 +1,396 @@
+/**
+ * command.ts - /delegate, the human path.
+ *
+ *   /delegate <goal> [options]     start a delegation
+ *   /delegate                      list runs, then act on the chosen one
+ *   /delegate read <id|prefix>     one run in full
+ *   /delegate log <id|prefix>      the tail of the child output
+ *   /delegate cancel <id|prefix|all>  stop runs
+ *
+ * The command is a second front end for the same registry the delegate_* tools
+ * use, so it accepts the same options and enforces the same limits. Anything the
+ * tool schema rejects is rejected here too, and a relative --cwd resolves
+ * against the session directory rather than this process's working directory.
+ */
+
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
+import type { RunRegistry } from "./registry.ts";
+import { formatOutcome, type RunHandle } from "./run.ts";
+
+const STATUS_KEY = "delegate";
+const WIDGET_KEY = "delegate";
+
+export interface DelegateCommandOptions {
+	/** The registry of the session this command runs in. */
+	registryFor: (ctx: ExtensionCommandContext) => RunRegistry;
+	defaults: { maxTurns: number; timeoutMinutes: number };
+}
+
+const USAGE = [
+	"Usage: /delegate <goal> [options]",
+	"",
+	"Options:",
+	"  --model <provider/id>  child model (default: this session model, passed explicitly)",
+	"  --turns <n>            max model turns, 1-500 (default 150)",
+	"  --minutes <n>          wall-clock cap, 1-240 (default 60)",
+	"  --done <criteria>      explicit completion criteria",
+	"  --context <facts>      only what the child cannot discover itself",
+	"  --tools <list>         child tool allowlist, e.g. read,grep",
+	"  --scope <session|workspace>  workspace survives Pi exiting",
+	"  --isolated             no ambient extensions, skills, MCP servers, or context files",
+	"  --cwd <dir>            child working directory, relative to the session directory",
+	"",
+	"Put -- on its own to end options when the goal itself contains --words.",
+	"",
+	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate cancel <id|prefix|all>",
+].join("\n");
+
+const KNOWN_FLAGS = new Set(["model", "turns", "minutes", "done", "context", "tools", "scope", "isolated", "cwd"]);
+
+/** Flags that stand alone; their value is their presence. */
+const BOOLEAN_FLAGS = new Set(["isolated"]);
+
+/** Split on whitespace, honouring single and double quotes. */
+function tokenize(input: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: string | undefined;
+	let started = false;
+	for (const char of input) {
+		if (quote) {
+			if (char === quote) quote = undefined;
+			else current += char;
+			continue;
+		}
+		if (char === '"' || char === "'") {
+			quote = char;
+			started = true;
+			continue;
+		}
+		if (/\s/u.test(char)) {
+			if (started || current) {
+				tokens.push(current);
+				current = "";
+				started = false;
+			}
+			continue;
+		}
+		current += char;
+		started = true;
+	}
+	if (started || current) tokens.push(current);
+	return tokens;
+}
+
+/** Parse one invocation: the goal, plus every option it carries. */
+function parseInvocation(raw: string): { goal: string; flags: Record<string, string> } {
+	const tokens = tokenize(raw);
+	const flags: Record<string, string> = {};
+	const rest: string[] = [];
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (token === undefined) continue;
+		// A bare -- ends option parsing, so a goal may carry its own --words.
+		if (token === "--") {
+			rest.push(...tokens.slice(index + 1));
+			break;
+		}
+		const inline = /^--([a-z]+)=(.*)$/u.exec(token);
+		if (inline?.[1] !== undefined && inline[2] !== undefined && KNOWN_FLAGS.has(inline[1])) {
+			flags[inline[1]] = inline[2];
+			continue;
+		}
+		const named = /^--([a-z]+)$/u.exec(token);
+		const name = named?.[1];
+		if (name !== undefined && BOOLEAN_FLAGS.has(name)) {
+			flags[name] = "true";
+			continue;
+		}
+		if (name !== undefined && KNOWN_FLAGS.has(name)) {
+			const value = tokens[index + 1];
+			if (value === undefined) throw new Error(`--${name} needs a value.`);
+			flags[name] = value;
+			index += 1;
+			continue;
+		}
+		rest.push(token);
+	}
+	return { goal: rest.join(" ").trim(), flags };
+}
+
+interface NumberBounds {
+	min: number;
+	max: number;
+	integer?: boolean;
+}
+
+/**
+ * One numeric option, bounded the way the tool schema bounds it.
+ *
+ * The schema is the machine contract; a human typing /delegate gets the same
+ * answer from the command instead of a start that fails validation later.
+ */
+function boundedNumber(
+	value: string | undefined,
+	fallback: number,
+	name: string,
+	bounds: NumberBounds,
+): number {
+	if (value === undefined) return fallback;
+	const parsed = Number(value);
+	if (!Number.isFinite(parsed) || parsed < bounds.min) {
+		throw new Error(`--${name} must be a number of at least ${bounds.min}.`);
+	}
+	if (parsed > bounds.max) {
+		throw new Error(`--${name} must be at most ${bounds.max}.`);
+	}
+	return bounds.integer ? Math.round(parsed) : parsed;
+}
+
+function booleanFlag(value: string | undefined, fallback: boolean, name: string): boolean {
+	if (value === undefined) return fallback;
+	if (value === "true") return true;
+	if (value === "false") return false;
+	throw new Error(`--${name} takes true or false.`);
+}
+
+function emit(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" | "error" = "info") {
+	if (ctx.mode === "tui" || ctx.mode === "rpc") {
+		try {
+			ctx.ui.notify(text, level);
+		} catch {
+			// UI is optional
+		}
+		return;
+	}
+	process.stdout.write(`${text}\n`);
+}
+
+export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateCommandOptions) {
+	const pane = (ctx: ExtensionCommandContext) => {
+		try {
+			const registry = options.registryFor(ctx);
+			const lines = registry.lines();
+			ctx.ui.setStatus(STATUS_KEY, registry.statusLine());
+			ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined);
+		} catch {
+			// status and widgets are TUI-only
+		}
+	};
+
+	/** Resolve a run id from a full id or an unambiguous prefix. */
+	const resolveId = (registry: RunRegistry, target: string): string | undefined => {
+		const trimmed = target.trim();
+		if (!trimmed) return undefined;
+		const runs = registry.list();
+		const exact = runs.find((handle) => handle.runId === trimmed);
+		if (exact) return exact.runId;
+		const matches = runs.filter((handle) => handle.runId.startsWith(trimmed));
+		return matches.length === 1 ? matches[0]?.runId : undefined;
+	};
+
+	/** The run a subcommand applies to: the named one, or the most recent. */
+	const targetRun = (registry: RunRegistry, target: string): string | undefined => {
+		if (target) return resolveId(registry, target);
+		return registry.list().at(-1)?.runId;
+	};
+
+	const list = async (ctx: ExtensionCommandContext) => {
+		const registry = options.registryFor(ctx);
+		const lines = registry.lines();
+		if (lines.length === 0) {
+			emit(ctx, `No delegations in this session.\n\n${USAGE}`);
+			return;
+		}
+		if (ctx.mode !== "tui") {
+			emit(ctx, ["Delegations:", ...lines].join("\n"));
+			return;
+		}
+		const choice = await ctx.ui.select("Delegations", ["(close)", ...lines]);
+		if (!choice || choice === "(close)") return;
+		const runId = choice.split(" · ")[0];
+		emit(ctx, (runId ? registry.describe(runId) : undefined) ?? "No such run.");
+	};
+
+	/** /delegate read: one run in full. */
+	const describeTarget = (ctx: ExtensionCommandContext, target: string) => {
+		const registry = options.registryFor(ctx);
+		const runId = targetRun(registry, target);
+		emit(ctx, runId ? (registry.describe(runId) ?? "No such run.") : "No matching run.");
+	};
+
+	/** /delegate log: the tail of the child stderr. */
+	const tailLog = (ctx: ExtensionCommandContext, target: string) => {
+		const registry = options.registryFor(ctx);
+		const runId = targetRun(registry, target);
+		const handle: RunHandle | undefined = runId ? registry.get(runId) : undefined;
+		if (!handle) {
+			emit(ctx, "No matching run.", "error");
+			return;
+		}
+		try {
+			const log = readFileSync(join(handle.runDir, "child.log"), "utf8").trim();
+			emit(ctx, log ? log.split("\n").slice(-40).join("\n") : "(no child stderr)");
+		} catch {
+			emit(ctx, "(no child log yet)");
+		}
+	};
+
+	/**
+	 * /delegate cancel: a full id, an unambiguous prefix, `all`, or nothing.
+	 *
+	 * The prefix rule is the same one read and log use. A prefix that matches
+	 * two runs is refused instead of cancelling a guess.
+	 */
+	const cancelTarget = async (ctx: ExtensionCommandContext, target: string) => {
+		const registry = options.registryFor(ctx);
+		const running = registry.list().filter((handle) => !handle.outcome);
+		if (running.length === 0) {
+			emit(ctx, "No running delegations to cancel.");
+			return;
+		}
+		let runIds: string[];
+		if (!target) {
+			const last = running.at(-1)?.runId;
+			runIds = last ? [last] : [];
+		} else if (target === "all") {
+			runIds = running.map((handle) => handle.runId);
+		} else {
+			const runId = resolveId(registry, target);
+			if (!runId) {
+				emit(ctx, `No matching run: ${target}`, "error");
+				return;
+			}
+			runIds = [runId];
+		}
+		const result = await registry.cancelRuns({ runIds });
+		pane(ctx);
+		for (const outcome of result.outcomes) {
+			emit(ctx, formatOutcome(outcome), outcome.status === "aborted" ? "warning" : "info");
+		}
+		if (!result.verifiedGone) emit(ctx, "WARNING: some descendants survived the fence.", "error");
+		if (result.unknown.length > 0) emit(ctx, `Unknown runs: ${result.unknown.join(", ")}`, "error");
+	};
+
+	/** /delegate <goal> [options]: parse, bound, admit, then report. */
+	const start = async (ctx: ExtensionCommandContext, raw: string) => {
+		const registry = options.registryFor(ctx);
+		let parsed: { goal: string; flags: Record<string, string> };
+		try {
+			parsed = parseInvocation(raw);
+		} catch (error) {
+			emit(ctx, `${(error as Error).message}\n\n${USAGE}`, "error");
+			return;
+		}
+		if (!parsed.goal) {
+			emit(ctx, USAGE, "error");
+			return;
+		}
+
+		let maxTurns: number;
+		let timeoutMinutes: number;
+		let scope: "session" | "workspace";
+		let isolated: boolean;
+		try {
+			maxTurns = boundedNumber(parsed.flags.turns, options.defaults.maxTurns, "turns", {
+				min: 1,
+				max: MAX_MAX_TURNS,
+				integer: true,
+			});
+			timeoutMinutes = boundedNumber(parsed.flags.minutes, options.defaults.timeoutMinutes, "minutes", {
+				min: 1,
+				max: MAX_TIMEOUT_MINUTES,
+			});
+			const requestedScope = parsed.flags.scope;
+			if (requestedScope !== undefined && requestedScope !== "workspace" && requestedScope !== "session") {
+				throw new Error("--scope must be session or workspace.");
+			}
+			scope = requestedScope === "workspace" ? "workspace" : "session";
+			isolated = booleanFlag(parsed.flags.isolated, false, "isolated");
+		} catch (error) {
+			emit(ctx, (error as Error).message, "error");
+			return;
+		}
+
+		// A relative --cwd belongs to the session, not to this process: the same
+		// answer the tool gives when it resolves ctx.cwd.
+		const requestedCwd = parsed.flags.cwd;
+		const runCwd = requestedCwd ? resolve(ctx.cwd, requestedCwd) : ctx.cwd;
+		const handle = await registry.start({
+			goal: parsed.goal,
+			doneWhen: parsed.flags.done,
+			context: parsed.flags.context,
+			maxTurns,
+			timeoutMinutes,
+			model: parsed.flags.model,
+			tools: parsed.flags.tools,
+			cwd: runCwd,
+			scope,
+			isolated,
+			onProgress: () => pane(ctx),
+		});
+		pane(ctx);
+		emit(
+			ctx,
+			[
+				`delegate started · ${handle.runId}`,
+				`Goal: ${shortGoal(parsed.goal, 90)}`,
+				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, scope ${scope}${isolated ? ", isolated" : ""}`,
+				"The result is posted into this session when the child settles.",
+			].join("\n"),
+		);
+
+		if (ctx.mode === "tui") {
+			// Nothing keeps a print-mode process alive for a session-scoped run, so
+			// only the interactive path returns immediately.
+			void handle.done.then(() => pane(ctx));
+			return;
+		}
+		const outcome = await handle.done;
+		pane(ctx);
+		emit(ctx, formatOutcome(outcome), outcome.status === "complete" ? "info" : "warning");
+	};
+
+	pi.registerCommand("delegate", {
+		description: "Delegate a goal to a fresh child agent and report back when it settles",
+		getArgumentCompletions: (prefix: string) => {
+			const items = [
+				{ value: "list", label: "list", description: "Show delegations in this session" },
+				{ value: "read", label: "read", description: "Describe one run" },
+				{ value: "log", label: "log", description: "Tail the child output of one run" },
+				{ value: "cancel", label: "cancel", description: "Cancel runs" },
+			];
+			const filtered = items.filter((item) => item.value.startsWith(prefix));
+			return filtered.length > 0 ? filtered : null;
+		},
+		async handler(args, ctx) {
+			const raw = args.trim();
+			// The first token selects the subcommand; everything after it is its
+			// argument, so a goal may start with any word that is not a subcommand.
+			const [first = ""] = raw.split(/\s+/u);
+			if (!raw || first === "list" || first === "status") {
+				await list(ctx);
+				pane(ctx);
+				return;
+			}
+			if (first === "read") return describeTarget(ctx, raw.slice("read".length).trim());
+			if (first === "log") return tailLog(ctx, raw.slice("log".length).trim());
+			if (first === "cancel") return cancelTarget(ctx, raw.slice("cancel".length).trim());
+			return start(ctx, raw);
+		},
+	});
+
+	// A footer that outlives the command: nothing else refreshes it while a child
+	// runs, so the widget is cleared on shutdown rather than left stale.
+	pi.on("session_shutdown", (_event, ctx) => {
+		try {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			ctx.ui.setWidget(WIDGET_KEY, undefined);
+		} catch {
+			// TUI-only
+		}
+	});
+}
