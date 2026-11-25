@@ -1,0 +1,65 @@
+{
+  "name": "pi-goal-delegate",
+  "version": "0.1.0",
+  "description": "Bounded delegation for Pi: one self-contained goal, a fresh child agent, and a contract that says when it is done and what proves it.",
+  "type": "module",
+  "license": "MPL-2.0",
+  "author": "Zhuocheng-Lang <2435060515@st.usst.edu.cn>",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-skill",
+    "pi",
+    "delegate",
+    "subagent",
+    "orchestration",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zhuocheng-Lang/pi-goal-delegate.git"
+  },
+  "homepage": "https://github.com/Zhuocheng-Lang/pi-goal-delegate#readme",
+  "bugs": {
+    "url": "https://github.com/Zhuocheng-Lang/pi-goal-delegate/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src/",
+    "skills/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "packageManager": "pnpm@12.23.0",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.6.0",
+    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@types/node": "^26.6.7",
+    "typebox": "^1.4.7",
+    "typescript": "^7.0.2"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 tests/",
+    "typecheck": "tsc --noEmit",
+    "verify": "pnpm run typecheck && pnpm test"
+  }
+}

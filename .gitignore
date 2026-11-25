@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Pi runtime state written by local tooling
+.pi/async-shell/
+.pi/delegate/
+
+# Build, test, and packaging output
+coverage/
+*.tgz
+*.log
+
+# Editor and OS noise
+.DS_Store
