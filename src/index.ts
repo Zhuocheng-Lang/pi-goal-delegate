@@ -179,41 +179,39 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_start",
 		label: "Delegate Goal",
 		description:
-			"Delegate one self-contained goal to a fresh Pi child process and return a handle in about a second. The child works in its own agent loop, keeps going after this call returns, and its completion wakes this session as a message. The child receives the goal, the done criteria, and a short context note: no conversation history, no plan, no file dump. Use codemode to start several delegations in parallel. Use delegate_await only when the next step in this same turn needs the result; a delegation usually takes minutes.",
+			"Admit one self-contained goal into a fresh Pi child process and return a handle in about a second. The child runs asynchronously without this session's conversation history. When the child settles, a delegate-completion message wakes this session.",
 		promptSnippet: "Delegate a self-contained goal to a fresh child agent without blocking the turn",
 		promptGuidelines: [
-			"Use delegate_start when a goal is self-contained and worth many turns of independent work in a clean context. A one-shot question belongs inline.",
-			"delegate_start returns a handle immediately; do not follow it with a long wait. End the turn and let the delegate-completion message resume the conversation.",
-			"Give delegate_start a goal plus doneWhen, not a conversation summary. Keep context to the few facts the child cannot discover itself.",
-			"Use delegate_await only when the next action in the same turn depends on the result: waitMs is capped at 50 seconds and a delegation usually needs minutes.",
-			"Use delegate_cancel to stop a delegation. It waits until the whole process tree is verified gone, so a heavy grandchild cannot leak.",
-			"Pass model to delegate_start when the child should run cheaper or on a different provider; without it the child runs the parent session model.",
+			"When a goal is self-contained and needs multi-turn work in a clean context, call delegate_start. Keep one-shot questions inline.",
+			"After delegate_start returns a live handle, end the turn and let the delegate-completion message resume the conversation.",
+			"Pass a falsifiable doneWhen and limit context to facts the child cannot discover from the repository.",
+			"When the child needs a cheaper model or a different provider, pass model explicitly.",
 		],
 		parameters: Type.Object({
-			goal: Type.String({ description: "The objective, stated as one self-contained goal. The child sees only this, doneWhen, and context." }),
+			goal: Type.String({ description: "One self-contained objective. The child receives only goal, doneWhen, and context." }),
 			doneWhen: Type.Optional(
 				Type.String({
-					description: "Explicit completion criteria. Prefer verifiable conditions: a command exits 0, a test passes, a file exists with specific content.",
+					description: "Verifiable completion criteria: a command exits 0, a test passes, or a file exists with specific content.",
 				}),
 			),
 			context: Type.Optional(
 				Type.String({
 					maxLength: 4000,
-					description: "Only the facts the child cannot discover itself: decisions already made, paths, constraints, what not to touch. Keep it short.",
+					description: "Facts the child cannot discover from the repository: prior decisions, paths, constraints, and files to leave unchanged.",
 				}),
 			),
 			maxTurns: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					maximum: MAX_MAX_TURNS,
-					description: "Maximum model turns for the child. One turn is one assistant response plus its tool calls. Default 150; the measured median of real delegations is 110.",
+					description: "Maximum model turns (one assistant response plus its tool calls). Default 150.",
 				}),
 			),
 			timeoutMinutes: Type.Optional(
 				Type.Number({
 					minimum: 1,
 					maximum: MAX_TIMEOUT_MINUTES,
-					description: "Wall-clock limit for the whole delegation. Default 60. The child enforces it even if this process dies.",
+					description: "Wall-clock limit in minutes. Default 60. Enforced by both parent and child.",
 				}),
 			),
 			model: Type.Optional(
@@ -221,26 +219,26 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			),
 			tools: Type.Optional(
 				Type.String({
-					description: "Optional comma-separated tool allowlist for the child, for example read,bash,edit,write. delegate_complete and delegate_blocked are always kept.",
+					description: "Comma-separated tool allowlist for the child, for example read,bash,edit,write. delegate_complete and delegate_blocked are always kept.",
 				}),
 			),
 			cwd: Type.Optional(Type.String({ description: "Working directory for the child. Defaults to the session directory." })),
 			scope: Type.Optional(
 				Type.String({
-					description: "session (default) reaps the child when this session quits and survives /reload. workspace lets the child outlive Pi and be re-adopted by a later Pi process.",
+					description: "session (default) reaps the child on session exit and survives /reload. workspace lets the child outlive Pi for re-adoption in the same directory.",
 				}),
 			),
 			isolated: Type.Optional(
 				Type.Boolean({
 					description:
-						"Start the child without ambient extensions, skills, MCP servers, and context files, keeping only the delegation protocol tools and the built-in tools. Default false: the child inherits the parent environment.",
+						"Start the child without ambient extensions, skills, MCP servers, and context files, keeping only protocol and built-in tools. Default false.",
 				}),
 			),
 			inlineSettleMs: Type.Optional(
 				Type.Integer({
 					minimum: 0,
 					maximum: MAX_INLINE_SETTLE_MS,
-					description: "Hold this call open up to this many milliseconds for an immediate settle, so a broken start fails here instead of in a background run. Default 1000. Expiry cancels nothing.",
+					description: "Wait up to this many milliseconds for an immediate settle so startup failures surface inline. Default 1000. Expiry cancels nothing.",
 				}),
 			),
 		}),
@@ -301,11 +299,11 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_await",
 		label: "Await Delegations",
 		description:
-			"Wait up to waitMs for one or more delegations to settle, then report their outcomes. This is the short form: it blocks this tool call and never cancels the work. waitMs is capped at 50000 to fit the codemode budget; a delegation usually needs minutes, so end the turn and let the completion message resume the conversation instead. waitMs 0 is a snapshot. A settle this call reports is not announced again.",
+			"Wait up to waitMs (max 50000) for one or more delegations to settle, or pass waitMs 0 for a point-in-time snapshot. Expiry never cancels the child. A settle reported here is claimed and will not trigger a duplicate delegate-completion message.",
 		promptSnippet: "Wait briefly for delegated goals, or snapshot their state",
 		promptGuidelines: [
-			"Use delegate_await only when the next action in this same turn depends on the result, and keep waitMs under 50 seconds.",
-			"Use delegate_await with waitMs 0 to snapshot a delegation instead of guessing its progress.",
+			"Call delegate_await only when the next action in the same turn depends on the result. For multi-minute runs, end the turn instead.",
+			"Pass waitMs 0 to snapshot live progress without blocking.",
 		],
 		parameters: Type.Object({
 			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: "One run id or an array of run ids." }),
@@ -354,10 +352,10 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_cancel",
 		label: "Cancel Delegations",
 		description:
-			"Stop running delegations. Cancellation is a ladder: a graceful signal, a grace period, then a process-tree fence, then a check that the tree is actually gone. It reports leaked child pids instead of claiming a clean stop. Cancelling the wait and cancelling the work are different operations: delegate_await never cancels.",
+			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a verification check that no descendant pid survived.",
 		promptSnippet: "Cancel delegated goals and verify the process tree is gone",
 		promptGuidelines: [
-			"Use delegate_cancel when a delegation is no longer wanted or is stuck; a timeout already cancels on its own.",
+			"When a delegation is no longer needed or is stuck, call delegate_cancel to terminate and verify its process tree.",
 		],
 		parameters: Type.Object({
 			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: "One run id, an array of run ids, or the string all." }),
