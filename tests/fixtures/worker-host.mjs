@@ -58,7 +58,7 @@ const ctx = {
 	},
 };
 
-worker(pi);
+worker(/** @type {any} */ (pi));
 
 const transcript = [];
 

@@ -34,7 +34,7 @@ import {
 	type StartRequest,
 } from "./run.ts";
 import { delegateRoot, runPaths, writeJsonAtomic } from "./spawn.ts";
-import { identityAlive, type ProcessIdentity } from "./identity.ts";
+import { identityAlive, processIdentity, type ProcessIdentity } from "./identity.ts";
 import { pruneRunRecords, type PruneResult } from "./retention.ts";
 
 export interface RegistryHost {
@@ -142,6 +142,9 @@ export class RunRegistry {
 	private readonly claims = new Map<string, number>();
 	private readonly held = new Map<string, RunOutcome>();
 	private queue: RunOutcome[] = [];
+	/** Settles that arrived while another session was the active one. */
+	private deferred: RunOutcome[] = [];
+	private readonly waiters = new Set<() => void>();
 	private delivered = new Set<string>();
 	private flushTimer?: ReturnType<typeof setTimeout>;
 	private lastPrunedAt = 0;
@@ -202,10 +205,18 @@ export class RunRegistry {
 				onProgress?.(progress, status);
 			},
 			onSettle: (outcome) => this.onSettle(outcome),
+			onAdmitted: (handle) => {
+				// Admitted is not settled: register and claim now, so the run is
+				// visible in the footer and cancelling it is possible while the
+				// bounded inline window is still open.
+				this.handles.set(handle.runId, handle);
+				this.claim([handle.runId]);
+			},
 		};
 		const handle = await startRun(request);
 		this.handles.set(handle.runId, handle);
 		if (handle.outcome?.settledInline) this.consume([handle.runId]);
+		this.release([handle.runId]);
 		return handle;
 	}
 
@@ -272,6 +283,12 @@ export class RunRegistry {
 				continue;
 			}
 			this.handles.set(handle.runId, handle);
+			// Ownership moved. Record it: leaving the dead owner in place would let
+			// a second session opened in this directory adopt the same run again.
+			writeJsonAtomic(runPaths(name).meta, {
+				...meta,
+				owner: { pid: process.pid, sessionId: this.host.sessionId, identity: processIdentity(process.pid) },
+			});
 			adopted.push(handle);
 		}
 		return adopted;
@@ -305,6 +322,7 @@ export class RunRegistry {
 		} catch {
 			// a footer is not worth failing a settle for
 		}
+		this.notifyWaiters();
 		this.maybePrune();
 		if ((this.claims.get(outcome.runId) ?? 0) > 0) {
 			this.held.set(outcome.runId, outcome);
@@ -334,6 +352,13 @@ export class RunRegistry {
 		const pending = this.queue.filter((outcome) => !this.delivered.has(outcome.runId));
 		this.queue = [];
 		if (pending.length === 0) return;
+		// A settle belongs to the session that started it. When another session is
+		// the active one, injecting it there would wake the wrong conversation:
+		// hold it until its own session is active again.
+		if (!this.isActive()) {
+			this.deferred.push(...pending);
+			return;
+		}
 		for (const outcome of pending) this.delivered.add(outcome.runId);
 		const lines: string[] = [];
 		for (const outcome of pending) {
@@ -363,6 +388,30 @@ export class RunRegistry {
 		} catch {
 			// The session may be shutting down; the record stays on disk.
 		}
+	}
+
+	/**
+	 * Whether a message from this registry belongs in the session that is active
+	 * right now.
+	 *
+	 * "No active session" counts as yes: a process that never acquired a
+	 * registry (a test, a headless caller) still has exactly one place to deliver.
+	 */
+	private isActive(): boolean {
+		const active = currentRegistry();
+		return active === undefined || active === this;
+	}
+
+	/** Deliver what arrived while another session was active. */
+	flushDeferred(): void {
+		if (this.deferred.length === 0) return;
+		this.queue.push(...this.deferred);
+		this.deferred = [];
+		this.flush();
+	}
+
+	private notifyWaiters(): void {
+		for (const waiter of [...this.waiters]) waiter();
 	}
 
 	/** Mark a settle as already reported, so it is not announced twice. */
@@ -458,19 +507,39 @@ export class RunRegistry {
 		}
 	}
 
-	/** Why a bounded wait ended. Only `expired` is a deadline. */
-	private async waitFor(
+	/**
+	 * Why a bounded wait ended. Only `expired` is a deadline.
+	 *
+	 * Event-driven: a settle notifies the wait directly, so a run that ends in
+	 * 20ms is reported in 20ms instead of at the next poll. The timeout and the
+	 * abort signal are the only timers involved, and both are torn down on exit.
+	 */
+	private waitFor(
 		predicate: () => boolean,
 		waitMs: number,
 		signal?: AbortSignal,
 	): Promise<"satisfied" | "expired" | "aborted"> {
-		const deadline = Date.now() + waitMs;
-		while (Date.now() < deadline) {
-			if (predicate()) return "satisfied";
-			if (signal?.aborted) return "aborted";
-			await new Promise((resolve) => setTimeout(resolve, 100));
-		}
-		return predicate() ? "satisfied" : "expired";
+		if (predicate()) return Promise.resolve("satisfied");
+		if (signal?.aborted) return Promise.resolve("aborted");
+		return new Promise((resolve) => {
+			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (reason: "satisfied" | "expired" | "aborted") => {
+				if (settled) return;
+				settled = true;
+				if (timer) clearTimeout(timer);
+				this.waiters.delete(listener);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(reason);
+			};
+			const listener = () => {
+				if (predicate()) finish("satisfied");
+			};
+			const onAbort = () => finish("aborted");
+			timer = setTimeout(() => finish(predicate() ? "satisfied" : "expired"), waitMs);
+			this.waiters.add(listener);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
 	}
 
 	async cancelRuns(options: CancelOptions): Promise<CancelResult> {
@@ -490,7 +559,7 @@ export class RunRegistry {
 				outcomes.push(handle.outcome);
 				continue;
 			}
-			const outcome = await handle.cancel("abort");
+			const outcome = await handle.cancel("abort", options.graceMs);
 			outcomes.push(outcome);
 			if (outcome.leakedPids?.length) verifiedGone = false;
 		}
@@ -530,14 +599,14 @@ export class RunRegistry {
 	statusLine(): string | undefined {
 		const live = this.list().filter((handle) => !isTerminal(handle.status));
 		if (live.length === 0) return undefined;
-		const [only] = live;
-		if (only) {
-			const handle = only;
-			const turns = `${handle.progress.turns}/${handle.maxTurns}`;
-			const preview = handle.progress.lastText ? ` · ${shortGoal(handle.progress.lastText, 40)}` : "";
-			return `delegate ${turns} turns${preview}`;
-		}
-		return `delegate: ${live.length} running`;
+		// One run gets its own turns and preview; several would be a chatty footer,
+		// so they collapse to a count.
+		if (live.length > 1) return `delegate: ${live.length} running`;
+		const only = live[0];
+		if (!only) return undefined;
+		const turns = `${only.progress.turns}/${only.maxTurns}`;
+		const preview = only.progress.lastText ? ` · ${shortGoal(only.progress.lastText, 40)}` : "";
+		return `delegate ${turns} turns${preview}`;
 	}
 
 	lines(): string[] {
@@ -546,8 +615,9 @@ export class RunRegistry {
 			const usage = outcome ? formatUsage(outcome.usage) : formatUsage(handle.progress.usage);
 			const status = outcome?.status ?? handle.status;
 			const turns = outcome ? outcome.turns : handle.progress.turns;
-			const meta = readMetaFile(handle.runId);
-			const scope = meta?.scope ?? "session";
+			// From the handle, not the record: rendering the footer must not read a
+			// file per run on every redraw.
+			const scope = handle.scope;
 			return [
 				handle.runId,
 				status,
@@ -555,7 +625,7 @@ export class RunRegistry {
 				formatDuration((outcome?.durationMs ?? Date.now() - handle.startedAt)),
 				scope,
 				usage,
-				shortGoal(outcome?.goal ?? meta?.goal ?? "", 70),
+				shortGoal(outcome?.goal ?? handle.goal, 70),
 			].filter(Boolean).join(" · ");
 		});
 	}
@@ -623,21 +693,22 @@ function handoffKey(sessionId: string, cwd: string): string {
 	return `${process.pid}|${sessionId}|${real}`;
 }
 
-export function publishHandoff(registry: RunRegistry, cwd: string): void {
+export function publishHandoff(registry: RunRegistry, cwd: string, ttlMs: number = HANDOFF_TTL_MS): void {
 	const slots = hub().slots;
 	const key = handoffKey(registry.sessionId, cwd);
+	const ttl = Math.max(0, ttlMs);
 	// The slot owns the registry from here. A claim puts it back in the map; a
 	// slot nobody claims expires into cancellation, so no entry goes stale.
 	forgetRegistry(registry.sessionId);
 	const previous = slots.get(key);
 	if (previous?.timer) clearTimeout(previous.timer);
-	const slot: HandoffSlot = { key, registry, deadline: Date.now() + HANDOFF_TTL_MS };
+	const slot: HandoffSlot = { key, registry, deadline: Date.now() + ttl };
 	slot.timer = setTimeout(() => {
 		const current = slots.get(key);
 		if (current !== slot) return;
 		slots.delete(key);
 		void slot.registry.cancelAll("abort");
-	}, HANDOFF_TTL_MS);
+	}, ttl);
 	slot.timer.unref?.();
 	slots.set(key, slot);
 }
@@ -689,6 +760,8 @@ export function acquireRegistry(host: RegistryHost): { registry: RunRegistry; re
 	const registry = handed ?? registries.get(host.sessionId) ?? new RunRegistry(host);
 	registry.rebind(host);
 	remember(registry);
+	// This session is active again: report what settled while another one was.
+	registry.flushDeferred();
 	return { registry, resumed: handed !== undefined };
 }
 

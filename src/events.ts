@@ -205,6 +205,27 @@ export class LiveTail {
 	}
 }
 
+/**
+ * Read the last bytes of a file another process appends to.
+ *
+ * A capped child log is 32 MiB. Reading it whole to show forty lines allocates
+ * the whole log and blocks the event loop for the duration, which is exactly the
+ * wrong thing to do while a run is live.
+ */
+export async function readTail(path: string, maxBytes: number): Promise<string> {
+	const handle = await open(path, "r");
+	try {
+		const stat = await handle.stat();
+		const length = Math.min(stat.size, Math.max(0, maxBytes));
+		if (length <= 0) return "";
+		const buffer = Buffer.alloc(length);
+		const { bytesRead } = await handle.read(buffer, 0, length, stat.size - length);
+		return buffer.subarray(0, bytesRead).toString("utf8");
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Read a file range; returns an empty buffer when the file is shorter. */
 export async function readRange(path: string, start: number, end: number): Promise<Buffer> {
 	const handle = await open(path, "r");

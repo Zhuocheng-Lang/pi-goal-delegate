@@ -5,84 +5,191 @@
  * the contract that replaced it: a sealed exit record, then a normal process
  * exit with a status code, never a terminating signal.
  *
+ * The owner watch is the other half of the contract. fd 3 is the only handle Pi
+ * keeps on a run: EOF means the owning Pi died and the tree must go, the line
+ * "release" means ownership moved and the tree must live.
+ *
  * Run: node --test tests/
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const { SUPERVISOR_PATH } = await import("../src/spawn.ts");
+import { taggedPids } from "../src/identity.ts";
+import { SUPERVISOR_PATH } from "../src/spawn.ts";
+import { NAP_MARKER, pidAlive, reapTagged, tempDir, waitFor } from "./support.mjs";
 
-/** Run one supervisor to completion and report how it ended. */
-async function runSupervisor(argv, { watch = false, capBytes = 4096 } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "delegate-supervisor-"));
-  writeFileSync(join(dir, "argv.json"), JSON.stringify(argv));
-  const child = spawn(
-    process.execPath,
-    [SUPERVISOR_PATH, dir, String(capBytes), watch ? "1" : "0", tmpdir()],
-    { stdio: ["ignore", "ignore", "ignore", "pipe"] },
-  );
-  if (watch) child.stdio[3].end();
-  const [code, signal] = await once(child, "close");
-  let exit;
-  try {
-    exit = JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
-  } catch {
-    exit = undefined;
-  }
-  return { dir, code, signal, exit };
+/** A child that starts a grandchild and then does nothing, like a real child. */
+const CHILD_WITH_GRANDCHILD = `
+const { spawn } = require("node:child_process");
+spawn("sleep", ["` + NAP_MARKER + `"], { stdio: "ignore" });
+setInterval(() => {}, 1000);
+`;
+
+let nextTag = 0;
+
+/**
+ * Run one supervisor.
+ *
+ * A watched supervisor is spawned detached, exactly as production does it: the
+ * kill(2) that the owner watch falls back to addresses a process group, and a
+ * supervisor in the test's own group has no group of its own to kill.
+ */
+function startSupervisor(t, argv, options = {}) {
+	const { watch = false, capBytes = 4096 } = options;
+	const dir = tempDir(t, "delegate-supervisor");
+	writeFileSync(join(dir, "argv.json"), JSON.stringify(argv));
+	const tag = "dl_supervisor_" + process.pid + "_" + (nextTag += 1);
+	reapTagged(t, tag);
+	const child = spawn(process.execPath, [SUPERVISOR_PATH, dir, String(capBytes), watch ? "1" : "0", tmpdir()], {
+		detached: watch,
+		stdio: ["ignore", "ignore", "ignore", "pipe"],
+		env: { ...process.env, PI_DELEGATE_RUN: tag },
+	});
+	t.after(() => {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			// already gone, or never had its own group
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// already gone
+		}
+	});
+	const exited = once(child, "close").then(([code, signal]) => ({ code, signal }));
+	return {
+		dir,
+		child,
+		tag,
+		owner: /** @type {import("node:stream").Writable} */ (child.stdio[3]),
+		exited,
+		exitRecord() {
+			try {
+				return JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
+			} catch {
+				return undefined;
+			}
+		},
+	};
 }
 
-test("supervisor: a normal child leaves a sealed record and exit code 0", async () => {
-  const run = await runSupervisor({ command: process.execPath, args: ["-e", "process.exit(0)"] });
-  assert.equal(run.signal, null, "the supervisor does not kill itself");
-  assert.equal(run.code, 0);
-  assert.equal(run.exit.exitCode, 0);
-  assert.equal(run.exit.signal, null);
+/** Live pids in this supervisor's tag whose command line carries the marker. */
+function grandchildren(tag) {
+	const found = [];
+	for (const pid of taggedPids(tag)) {
+		try {
+			if (readFileSync("/proc/" + pid + "/cmdline", "utf8").includes(NAP_MARKER)) found.push(pid);
+		} catch {
+			// exited between the scan and the read
+		}
+	}
+	return found;
+}
+
+test("supervisor: a normal child leaves a sealed record and exit code 0", async (t) => {
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", "process.exit(0)"] });
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null, "the supervisor does not kill itself");
+	assert.equal(code, 0);
+	const exit = run.exitRecord();
+	assert.equal(exit.exitCode, 0);
+	assert.equal(exit.signal, null);
 });
 
-test("supervisor: a child that fails is still an orderly supervisor exit", async () => {
-  const run = await runSupervisor({ command: process.execPath, args: ["-e", "process.exit(3)"] });
-  assert.equal(run.signal, null);
-  assert.equal(run.code, 0, "the child failed; the supervisor did its job");
-  assert.equal(run.exit.exitCode, 3, "the child's code is recorded, not invented");
+test("supervisor: a child that fails is still an orderly supervisor exit", async (t) => {
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", "process.exit(3)"] });
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null);
+	assert.equal(code, 0, "the child failed; the supervisor did its job");
+	assert.equal(run.exitRecord().exitCode, 3, "the child's code is recorded, not invented");
 });
 
-test("supervisor: a command that cannot start is recorded and reported", async () => {
-  const run = await runSupervisor({ command: "definitely-not-a-real-command-xyz", args: [] });
-  assert.equal(run.signal, null);
-  assert.equal(run.code, 1, "a supervisor that could not run the child says so");
-  assert.match(String(run.exit?.error), /ENOENT|not found/i);
+test("supervisor: a command that cannot start is recorded and reported", async (t) => {
+	const run = startSupervisor(t, { command: "definitely-not-a-real-command-xyz", args: [] });
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null);
+	assert.equal(code, 1, "a supervisor that could not run the child says so");
+	assert.match(String(run.exitRecord()?.error), /ENOENT|not found/i);
 });
 
-test("supervisor: a missing argv record is recorded and reported", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "delegate-supervisor-bad-"));
-  const child = spawn(process.execPath, [SUPERVISOR_PATH, dir, "4096", "0", tmpdir()], {
-    stdio: ["ignore", "ignore", "ignore", "pipe"],
-  });
-  const [code, signal] = await once(child, "close");
-  assert.equal(signal, null);
-  assert.equal(code, 1);
-  const exit = JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
-  assert.match(String(exit.error), /cannot read argv\.json/);
+test("supervisor: a missing argv record is recorded and reported", async (t) => {
+	const dir = tempDir(t, "delegate-supervisor-bad");
+	const child = spawn(process.execPath, [SUPERVISOR_PATH, dir, "4096", "0", tmpdir()], {
+		stdio: ["ignore", "ignore", "ignore", "pipe"],
+	});
+	const [code, signal] = await once(child, "close");
+	assert.equal(signal, null);
+	assert.equal(code, 1);
+	const exit = JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
+	assert.match(String(exit.error), /cannot read argv\.json/);
 });
 
-test("supervisor: the log cap stops writing but keeps draining", async () => {
-  const script = "process.stdout.write('x'.repeat(20000)); process.stderr.write('y'.repeat(5000));";
-  const run = await runSupervisor({ command: process.execPath, args: ["-e", script] }, { capBytes: 1024 });
-  assert.equal(run.code, 0, "a capped stream is not a failed run");
-  assert.equal(run.exit.exitCode, 0);
-  const events = readFileSync(join(run.dir, "child.jsonl"));
-  assert.equal(events.length, 1024, "the log stops at the cap");
-  const stderrBytes = readFileSync(join(run.dir, "child.log")).length;
-  assert.equal(stderrBytes, 1024, "the other stream is capped on its own account");
-  const cap = JSON.parse(readFileSync(join(run.dir, "log-cap.json"), "utf8"));
-  assert.deepEqual(cap.streams.sort(), ["stderr", "stdout"], "both capped streams are named");
-  assert.equal(cap.capBytes, 1024);
+test("supervisor: the log cap stops writing but keeps draining", async (t) => {
+	const script = "process.stdout.write('x'.repeat(20000)); process.stderr.write('y'.repeat(5000));";
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", script] }, { capBytes: 1024 });
+	const { code } = await run.exited;
+	assert.equal(code, 0, "a capped stream is not a failed run");
+	assert.equal(run.exitRecord().exitCode, 0);
+	assert.equal(readFileSync(join(run.dir, "child.jsonl")).length, 1024, "the log stops at the cap");
+	assert.equal(readFileSync(join(run.dir, "child.log")).length, 1024, "the other stream is capped on its own account");
+	const cap = JSON.parse(readFileSync(join(run.dir, "log-cap.json"), "utf8"));
+	assert.deepEqual(cap.streams.sort(), ["stderr", "stdout"], "both capped streams are named");
+	assert.equal(cap.capBytes, 1024);
+});
+
+test("supervisor: losing the owner takes the whole tree down", { skip: process.platform !== "linux" }, async (t) => {
+	const script = join(tempDir(t, "delegate-supervisor-child"), "child.cjs");
+	writeFileSync(script, CHILD_WITH_GRANDCHILD);
+	const run = startSupervisor(t, { command: process.execPath, args: [script] }, { watch: true });
+	const grandchild = await waitFor(() => grandchildren(run.tag)[0], { label: "the grandchild to start" });
+	assert.ok(pidAlive(grandchild));
+
+	// EOF on fd 3 is what an owning Pi leaves behind when it dies.
+	run.owner.destroy();
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null, "the supervisor still leaves by exit code, not by signal");
+	assert.equal(code, 0);
+	const exit = run.exitRecord();
+	assert.match(String(exit.signal), /SIGTERM|SIGKILL/, "the child's death by signal is recorded");
+	await waitFor(() => !pidAlive(grandchild), { label: "the grandchild to be killed" });
+	assert.deepEqual(grandchildren(run.tag), [], "no descendant outlived the owner");
+});
+
+test("supervisor: owner bytes are not a protocol, only EOF is", { skip: process.platform !== "linux" }, async (t) => {
+	const script = join(tempDir(t, "delegate-supervisor-child"), "child.cjs");
+	writeFileSync(script, CHILD_WITH_GRANDCHILD);
+	const run = startSupervisor(t, { command: process.execPath, args: [script] }, { watch: true });
+	const grandchild = await waitFor(() => grandchildren(run.tag)[0], { label: "the grandchild to start" });
+
+	run.owner.write("keep-alive\n");
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.ok(pidAlive(grandchild), "arbitrary bytes on fd 3 do not end the run");
+
+	run.owner.destroy();
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null);
+	assert.equal(code, 0);
+	assert.match(String(run.exitRecord().signal), /SIGTERM|SIGKILL/, "the tree ends when the owner goes away");
+	await waitFor(() => !pidAlive(grandchild), { label: "the grandchild to be killed" });
+});
+
+test("supervisor: an EOF after the child finished does not rewrite its exit record", async (t) => {
+	const run = startSupervisor(
+		t,
+		{ command: process.execPath, args: ["-e", "setTimeout(() => process.exit(0), 100)"] },
+		{ watch: true },
+	);
+	// Let the child finish on its own before the owner disappears.
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	run.owner.destroy();
+	const { code, signal } = await run.exited;
+	assert.equal(signal, null);
+	assert.equal(code, 0);
+	assert.equal(run.exitRecord().exitCode, 0, "the child's own exit is recorded, not a cancellation");
 });

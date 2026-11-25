@@ -6,264 +6,426 @@
  * option names, the same numeric limits, prefix resolution for every
  * subcommand, and --cwd resolved against the session directory.
  *
+ * The command has three output modes and each one is exercised: rpc goes
+ * through ui.notify, tui also draws the footer and asks the user to pick a run,
+ * and a plain print session writes to stdout.
+ *
  * Run: node --test tests/
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { test } from "node:test";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const fixture = join(here, "fixtures", "fake-pi.mjs");
+import { registerDelegateCommand } from "../src/command.ts";
+import { RunRegistry } from "../src/registry.ts";
+import { runPaths } from "../src/spawn.ts";
+import { delegateEnv, projectDir, waitFor } from "./support.mjs";
 
-const { registerDelegateCommand } = await import("../src/command.ts");
-const { RunRegistry } = await import("../src/registry.ts");
-const { runPaths } = await import("../src/spawn.ts");
-
-function freshEnv(name) {
-  const home = mkdtempSync(join(tmpdir(), "delegate-cmd-" + name + "-"));
-  process.env.PI_DELEGATE_HOME = home;
-  process.env.PI_DELEGATE_PI_COMMAND = fixture;
-  process.env.PI_DELEGATE_FAKE = "complete";
-  delete process.env.PI_SUBAGENT_PARENT_SESSION;
-  return home;
+function makeRegistry(t, cwd) {
+	const registry = new RunRegistry({
+		sessionId: "cmd-session",
+		cwd,
+		thinking: "off",
+		parentModel: "faux/faux-1",
+		activeTools: ["codemode"],
+		deliver: () => {},
+		refresh: () => {},
+	});
+	t.after(() => registry.cancelAll("abort"));
+	return registry;
 }
 
-function makeRegistry(cwd) {
-  return new RunRegistry({
-    sessionId: "cmd-session",
-    cwd,
-    thinking: "off",
-    parentModel: "faux/faux-1",
-    activeTools: ["codemode"],
-    notify: () => {},
-    deliver: () => {},
-    refresh: () => {},
-  });
-}
-
-/** A Pi command host: capture the handler and the notifications it emits. */
-function harness(registry, cwd) {
-  const notes = [];
-  const commands = new Map();
-  const pi = {
-    registerCommand(name, definition) {
-      commands.set(name, definition);
-    },
-    on: () => {},
-  };
-  const ctx = {
-    mode: "rpc",
-    cwd,
-    ui: {
-      notify: (text, level) => notes.push({ text, level: level ?? "info" }),
-      setStatus: () => {},
-      setWidget: () => {},
-      select: async () => undefined,
-    },
-  };
-  registerDelegateCommand(pi, {
-    registryFor: () => registry,
-    refreshStatus: () => {},
-    defaults: { maxTurns: 150, timeoutMinutes: 60 },
-  });
-  const command = commands.get("delegate");
-  return {
-    run: (args) => command.handler(args, ctx),
-    notes,
-    text: () => notes.map((note) => note.text).join("\n"),
-    lastLevel: () => notes.at(-1)?.level,
-  };
+/** A Pi command host: capture the handler, the notifications, and the footer. */
+function harness(registry, cwd, options = {}) {
+	const notes = [];
+	const commands = new Map();
+	const hooks = new Map();
+	const statuses = [];
+	const widgets = [];
+	const pi = {
+		registerCommand(name, definition) {
+			commands.set(name, definition);
+		},
+		on(name, handler) {
+			const list = hooks.get(name) ?? [];
+			list.push(handler);
+			hooks.set(name, list);
+		},
+	};
+	const ctx = {
+		mode: options.mode ?? "rpc",
+		cwd,
+		ui: {
+			notify: (text, level) => notes.push({ text, level: level ?? "info" }),
+			setStatus: (_key, value) => statuses.push(value),
+			setWidget: (_key, value) => widgets.push(value),
+			select: options.select ?? (async () => undefined),
+		},
+	};
+	registerDelegateCommand(/** @type {any} */ (pi), {
+		registryFor: () => registry,
+		defaults: { maxTurns: 150, timeoutMinutes: 60 },
+	});
+	const command = commands.get("delegate");
+	assert.ok(command, "the command is registered");
+	return {
+		registry,
+		run: (args) => command.handler(args, ctx),
+		completions: (prefix) => command.getArgumentCompletions(prefix),
+		async shutdown(event) {
+			for (const handler of hooks.get("session_shutdown") ?? []) await handler(event, ctx);
+		},
+		notes,
+		statuses,
+		widgets,
+		text: () => notes.map((note) => note.text).join("\n"),
+		lastLevel: () => notes.at(-1)?.level,
+	};
 }
 
 /** Start one run through the command and return its record. */
 async function startOne(h, args) {
-  await h.run(args);
-  const handle = h.registry.list().at(-1);
-  assert.ok(handle, "the command started a run");
-  return { handle, spec: JSON.parse(readFileSync(runPaths(handle.runId).spec, "utf8")) };
+	await h.run(args);
+	const handle = h.registry.list().at(-1);
+	assert.ok(handle, "the command started a run");
+	return { handle, spec: JSON.parse(readFileSync(runPaths(handle.runId).spec, "utf8")) };
 }
 
-const cwdOf = () => mkdtempSync(join(tmpdir(), "delegate-cmd-cwd-"));
-
-/** Wait for the first run the command admitted. */
-async function waitForRun(registry, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const handle = registry.list().at(-1);
-    if (handle) return handle;
-    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
-  }
-  throw new Error("the command admitted no run");
+/**
+ * Capture what a print-mode session writes.
+ *
+ * The window is one command invocation and the original writer is restored
+ * before the test reports, so the runner's own stream is untouched.
+ */
+function captureStdout(t) {
+	const original = process.stdout.write;
+	const chunks = [];
+	process.stdout.write = (chunk) => {
+		chunks.push(String(chunk));
+		return true;
+	};
+	t.after(() => {
+		process.stdout.write = original;
+	});
+	return () => chunks.join("");
 }
 
-test("/delegate rejects budgets the tool schema would reject", async () => {
-  freshEnv("bounds");
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
+test("/delegate rejects budgets the tool schema would reject", async (t) => {
+	delegateEnv(t, { name: "bounds" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
 
-  for (const [args, expected] of [
-    ["a goal --turns 501", /--turns must be at most 500/],
-    ["a goal --turns 0", /--turns must be a number of at least 1/],
-    ["a goal --turns maybe", /--turns must be a number/],
-    ["a goal --minutes 241", /--minutes must be at most 240/],
-    ["a goal --minutes 0", /--minutes must be a number of at least 1/],
-    ["a goal --scope universe", /--scope must be session or workspace/],
-    ["a goal --isolated=sometimes", /--isolated takes true or false/],
-    ["a goal --turns", /--turns needs a value/],
-  ]) {
-    await h.run(args);
-    assert.match(h.text(), expected, args);
-    assert.equal(h.lastLevel(), "error", args);
-  }
-  assert.equal(registry.list().length, 0, "a rejected invocation starts nothing");
+	for (const [args, expected] of /** @type {Array<[string, RegExp]>} */ ([
+		["a goal --turns 501", /--turns must be at most 500/],
+		["a goal --turns 0", /--turns must be a number of at least 1/],
+		["a goal --turns maybe", /--turns must be a number/],
+		["a goal --minutes 241", /--minutes must be at most 240/],
+		["a goal --minutes 0", /--minutes must be a number of at least 1/],
+		["a goal --scope universe", /--scope must be session or workspace/],
+		["a goal --isolated=sometimes", /--isolated takes true or false/],
+		["a goal --turns", /--turns needs a value/],
+	])) {
+		await h.run(args);
+		assert.match(h.text(), expected, args);
+		assert.equal(h.lastLevel(), "error", args);
+	}
+	assert.equal(registry.list().length, 0, "a rejected invocation starts nothing");
 });
 
-test("/delegate accepts the documented boundary values", async () => {
-  freshEnv("bounds-ok");
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  const { spec } = await startOne(h, "boundary goal --turns 500 --minutes 240");
-  assert.equal(spec.maxTurns, 500);
-  assert.equal(spec.timeoutMinutes, 240);
+test("/delegate accepts the documented boundary values", async (t) => {
+	delegateEnv(t, { name: "bounds-ok" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "boundary goal --turns 500 --minutes 240");
+	assert.equal(spec.maxTurns, 500);
+	assert.equal(spec.timeoutMinutes, 240);
 });
 
-test("/delegate resolves a relative --cwd against the session directory", async () => {
-  freshEnv("cwd");
-  const cwd = cwdOf();
-  mkdirSync(join(cwd, "packages", "app"), { recursive: true });
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  const { spec } = await startOne(h, "cwd goal --cwd packages/app");
-  assert.equal(spec.cwd, resolve(cwd, "packages", "app"));
-  assert.notEqual(spec.cwd, resolve(process.cwd(), "packages/app"), "not this process working directory");
+test("/delegate resolves a relative --cwd against the session directory", async (t) => {
+	delegateEnv(t, { name: "cwd" });
+	const cwd = projectDir(t, "cwd");
+	mkdirSync(resolve(cwd, "packages", "app"), { recursive: true });
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "cwd goal --cwd packages/app");
+	assert.equal(spec.cwd, resolve(cwd, "packages", "app"));
+	assert.notEqual(spec.cwd, resolve(process.cwd(), "packages/app"), "not this process working directory");
 });
 
-test("/delegate --isolated reaches the child command line", async () => {
-  freshEnv("isolated");
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  const { handle, spec } = await startOne(h, "isolated goal --isolated");
-  assert.equal(spec.isolated, true);
-  const argv = JSON.parse(readFileSync(runPaths(handle.runId).argv, "utf8"));
-  assert.ok(argv.args.includes("--no-extensions"), "--isolated drops ambient extensions");
-  assert.ok(argv.args.includes("--no-skills"));
-  assert.ok(argv.args.includes("--no-mcp"));
-  assert.ok(argv.args.includes("--no-context-files"));
+test("/delegate --isolated reaches the child command line", async (t) => {
+	delegateEnv(t, { name: "isolated" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { handle, spec } = await startOne(h, "isolated goal --isolated");
+	assert.equal(spec.isolated, true);
+	const argv = JSON.parse(readFileSync(runPaths(handle.runId).argv, "utf8"));
+	assert.ok(argv.args.includes("--no-extensions"), "--isolated drops ambient extensions");
+	assert.ok(argv.args.includes("--no-skills"));
+	assert.ok(argv.args.includes("--no-mcp"));
+	assert.ok(argv.args.includes("--no-context-files"));
 
-  const { spec: plain } = await startOne(h, "plain goal");
-  assert.equal(plain.isolated, false, "the default is not isolated");
+	const { spec: plain } = await startOne(h, "plain goal");
+	assert.equal(plain.isolated, false, "the default is not isolated");
+
+	const { spec: off } = await startOne(h, "explicitly on --isolated=false");
+	assert.equal(off.isolated, false, "the flag can be stated and denied");
 });
 
-test("/delegate cancel resolves a run id prefix like read and log", async () => {
-  freshEnv("cancel");
-  process.env.PI_DELEGATE_FAKE = "nap";
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  // Outside the TUI the command waits for the outcome, so the start is not
-  // awaited until the cancel gives it one.
-  const starting = h.run("nap goal");
-  const handle = await waitForRun(registry);
-  const prefix = handle.runId.slice(0, 10);
-  assert.notEqual(prefix, handle.runId, "the prefix is an abbreviation");
-
-  await h.run("cancel " + prefix);
-  await starting;
-  assert.equal(registry.list().at(-1)?.outcome?.status, "aborted", "the prefix found the run");
-  assert.match(h.text(), /delegate aborted/);
-  process.env.PI_DELEGATE_FAKE = "complete";
+test("/delegate passes the model, tools, done and context options through", async (t) => {
+	delegateEnv(t, { name: "options" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(
+		h,
+		'ship it --model faux/cheap --tools read,grep --done "npm test exits 0" --context "the API is stable"',
+	);
+	assert.equal(spec.model, "faux/cheap");
+	assert.equal(spec.tools, "read,grep");
+	assert.equal(spec.doneWhen, "npm test exits 0", "a quoted value is one argument, not three");
+	assert.equal(spec.context, "the API is stable");
+	assert.equal(spec.goal, "ship it", "quoted options do not leak into the goal");
 });
 
-test("/delegate read and log resolve the same prefix", async () => {
-  freshEnv("readlog");
-  process.env.PI_DELEGATE_FAKE = "crash";
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  await h.run("crash goal");
-  const handle = registry.list().at(-1);
-  assert.ok(handle);
-  const prefix = handle.runId.slice(0, 10);
-
-  await h.run("read " + prefix);
-  assert.match(h.text(), new RegExp(handle.runId), "read resolved the prefix");
-
-  await h.run("log " + prefix);
-  assert.match(h.text(), /provider exploded/, "log printed the child stderr of the same run");
-
-  await h.run("read zzzz");
-  assert.match(h.text(), /No matching run/);
-  process.env.PI_DELEGATE_FAKE = "complete";
+test("/delegate keeps an unknown option in the goal instead of guessing", async (t) => {
+	delegateEnv(t, { name: "unknown-flag" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "explain --nope the parser");
+	assert.equal(spec.goal, "explain --nope the parser");
 });
 
-test("/delegate cancel refuses an ambiguous or unknown prefix", async () => {
-  freshEnv("cancel-unknown");
-  process.env.PI_DELEGATE_FAKE = "nap";
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  const first = h.run("nap goal one");
-  const second = h.run("nap goal two");
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline && registry.list().length < 2) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
-  }
-  assert.equal(registry.list().length, 2, "two runs are available");
-
-  await h.run("cancel dl_");
-  assert.equal(h.lastLevel(), "error", "a prefix matching both runs is refused");
-  assert.match(h.text(), /No matching run: dl_/);
-  assert.equal(registry.list().filter((handle) => handle.outcome).length, 0, "nothing was cancelled");
-
-  await h.run("cancel dl_zzzzzz");
-  assert.equal(h.lastLevel(), "error", "a prefix matching nothing is refused");
-
-  await registry.cancelRuns({ runIds: registry.list().map((handle) => handle.runId), graceMs: 1000 });
-  await Promise.all([first, second]);
-  process.env.PI_DELEGATE_FAKE = "complete";
+test("/delegate asks for a goal when only options are given", async (t) => {
+	delegateEnv(t, { name: "no-goal" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	await h.run("--turns 5");
+	assert.equal(h.lastLevel(), "error");
+	assert.match(h.text(), /Usage: \/delegate/);
+	assert.equal(registry.list().length, 0);
 });
 
-test("/delegate -- ends option parsing so a goal may contain its own flags", async () => {
-  freshEnv("dashdash");
-  const cwd = cwdOf();
-  const registry = makeRegistry(cwd);
-  const h = harness(registry, cwd);
-  h.registry = registry;
-  const { spec } = await startOne(h, "-- fix the --turns parser");
-  assert.equal(spec.goal, "fix the --turns parser");
-  assert.equal(spec.maxTurns, 150, "the goal text is not an option");
+test("/delegate cancel resolves a run id prefix like read and log", async (t) => {
+	delegateEnv(t, { name: "cancel", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	// Outside the TUI the command waits for the outcome, so the start is not
+	// awaited until the cancel gives it one.
+	const starting = h.run("nap goal");
+	const handle = await waitFor(() => registry.list().at(-1), { label: "the command to admit a run" });
+	const prefix = handle.runId.slice(0, 10);
+	assert.notEqual(prefix, handle.runId, "the prefix is an abbreviation");
+
+	await h.run("cancel " + prefix);
+	await starting;
+	assert.equal(registry.list().at(-1)?.outcome?.status, "aborted", "the prefix found the run");
+	assert.match(h.text(), /delegate aborted/);
 });
 
-test("/delegate usage documents every option the tool accepts", async () => {
-  freshEnv("usage");
-  const cwd = cwdOf();
-  const h = harness(makeRegistry(cwd), cwd);
-  await h.run("");
-  const usage = h.text();
-  for (const option of ["--model", "--turns", "--minutes", "--done", "--context", "--tools", "--scope", "--isolated", "--cwd"]) {
-    assert.ok(usage.includes(option), "usage names " + option);
-  }
-  assert.match(usage, /1-500/, "the turn cap is stated");
-  assert.match(usage, /1-240/, "the wall-clock cap is stated");
+test("/delegate read and log resolve the same prefix", async (t) => {
+	delegateEnv(t, { name: "readlog", fake: "crash" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	await h.run("crash goal");
+	const handle = registry.list().at(-1);
+	assert.ok(handle);
+	const prefix = handle.runId.slice(0, 10);
+
+	await h.run("read " + prefix);
+	assert.match(h.text(), new RegExp(handle.runId), "read resolved the prefix");
+
+	await h.run("log " + prefix);
+	assert.match(h.text(), /provider exploded/, "log printed the child stderr of the same run");
+
+	await h.run("read zzzz");
+	assert.match(h.text(), /No matching run/);
 });
 
-test("/delegate list reports an empty session with usage instead of failing", async () => {
-  freshEnv("list");
-  const cwd = cwdOf();
-  const h = harness(makeRegistry(cwd), cwd);
-  await h.run("list");
-  assert.match(h.text(), /No delegations in this session/);
+test("/delegate read and log default to the most recent run", async (t) => {
+	delegateEnv(t, { name: "defaults" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	const { handle } = await startOne(h, "a completed goal");
+
+	await h.run("read");
+	assert.match(h.text(), new RegExp(handle.runId), "read with no argument picks the newest run");
+
+	await h.run("log");
+	assert.match(h.text(), /no child stderr/, "a quiet child has an empty stderr log");
+});
+
+test("/delegate log shows the end of a large child log without reading all of it", async (t) => {
+	delegateEnv(t, { name: "log-tail" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	const { handle } = await startOne(h, "a completed goal");
+	const logPath = runPaths(handle.runId).log;
+	const filler = "x".repeat(200_000);
+	writeFileSync(logPath, "FIRST-LINE\n" + filler + "\n" + Array.from({ length: 5 }, (_, index) => "LINE " + index).join("\n") + "\nLAST-LINE\n");
+
+	await h.run("log");
+	const text = h.text();
+	assert.match(text, /LAST-LINE/, "the tail is shown");
+	assert.doesNotMatch(text, /FIRST-LINE/, "the head of a large log is not read");
+	assert.ok(text.length < 70_000, "and the output stays inside the tail window (" + text.length + " bytes)");
+});
+
+test("/delegate log says so when the child log is gone", async (t) => {
+	delegateEnv(t, { name: "loggone" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	const { handle } = await startOne(h, "a completed goal");
+	const logPath = runPaths(handle.runId).log;
+	if (existsSync(logPath)) unlinkSync(logPath);
+	await h.run("log " + handle.runId);
+	assert.match(h.text(), /no child log yet/);
+});
+
+test("/delegate cancel refuses an ambiguous or unknown prefix", async (t) => {
+	delegateEnv(t, { name: "cancel-unknown", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	const first = h.run("nap goal one");
+	const second = h.run("nap goal two");
+	await waitFor(() => registry.list().length === 2, { label: "both runs to be admitted" });
+
+	await h.run("cancel dl_");
+	assert.equal(h.lastLevel(), "error", "a prefix matching both runs is refused");
+	assert.match(h.text(), /No matching run: dl_/);
+	assert.equal(registry.list().filter((handle) => handle.outcome).length, 0, "nothing was cancelled");
+
+	await h.run("cancel dl_zzzzzz");
+	assert.equal(h.lastLevel(), "error", "a prefix matching nothing is refused");
+
+	await registry.cancelRuns({ runIds: registry.list().map((handle) => handle.runId), graceMs: 0 });
+	await Promise.all([first, second]);
+});
+
+test("/delegate cancel with no argument stops the newest run, all stops every run", async (t) => {
+	delegateEnv(t, { name: "cancel-forms", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd);
+	const first = h.run("nap goal one");
+	const second = h.run("nap goal two");
+	await waitFor(() => registry.list().length === 2, { label: "both runs to be admitted" });
+	const [a, b] = registry.list();
+
+	await h.run("cancel");
+	assert.equal(b.outcome?.status, "aborted", "no argument means the newest run");
+	assert.equal(a.outcome, undefined, "and leaves the older one alone");
+
+	await h.run("cancel all");
+	assert.equal(a.outcome?.status, "aborted", "all means every running run");
+	await Promise.all([first, second]);
+
+	await h.run("cancel");
+	assert.match(h.text(), /No running delegations to cancel/, "a session with nothing live says so");
+});
+
+test("/delegate -- ends option parsing so a goal may contain its own flags", async (t) => {
+	delegateEnv(t, { name: "dashdash" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "-- fix the --turns parser");
+	assert.equal(spec.goal, "fix the --turns parser");
+	assert.equal(spec.maxTurns, 150, "the goal text is not an option");
+});
+
+test("/delegate usage documents every option the tool accepts", async (t) => {
+	delegateEnv(t, { name: "usage" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	await h.run("");
+	const usage = h.text();
+	for (const option of ["--model", "--turns", "--minutes", "--done", "--context", "--tools", "--scope", "--isolated", "--cwd"]) {
+		assert.ok(usage.includes(option), "usage names " + option);
+	}
+	assert.match(usage, /1-500/, "the turn cap is stated");
+	assert.match(usage, /1-240/, "the wall-clock cap is stated");
+});
+
+test("/delegate offers completions for its subcommands", async (t) => {
+	delegateEnv(t, { name: "completions" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	assert.deepEqual(h.completions("c").map((item) => item.value), ["cancel"]);
+	assert.deepEqual(h.completions("l").map((item) => item.value), ["list", "log"]);
+	assert.equal(h.completions("z"), null, "no match offers no list");
+});
+
+test("/delegate list reports an empty session with usage instead of failing", async (t) => {
+	delegateEnv(t, { name: "list" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	await h.run("list");
+	assert.match(h.text(), /No delegations in this session/);
+	await h.run("status");
+	assert.match(h.text(), /No delegations in this session/, "status is list");
+});
+
+test("/delegate list in a TUI offers the runs and describes the chosen one", async (t) => {
+	delegateEnv(t, { name: "list-tui" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, { mode: "tui", select: async (_title, items) => items[1] });
+	await h.run("a completed goal");
+	await h.run("list");
+	assert.match(h.text(), new RegExp(registry.list()[0].runId), "the chosen run is described");
+	assert.ok(
+		h.widgets.some((widget) => Array.isArray(widget) && widget.length > 0),
+		"the footer is redrawn from the registry",
+	);
+});
+
+test("/delegate list in a TUI closes without describing anything", async (t) => {
+	delegateEnv(t, { name: "list-close" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, { mode: "tui", select: async (_title, items) => items[0] });
+	await h.run("a completed goal");
+	const before = h.notes.length;
+	await h.run("list");
+	assert.equal(h.notes.length, before, "choosing (close) reports nothing");
+});
+
+test("/delegate in a TUI returns before the run settles", async (t) => {
+	delegateEnv(t, { name: "tui-start", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, { mode: "tui" });
+	const started = Date.now();
+	await h.run("a long goal");
+	assert.ok(Date.now() - started < 3000, "the interactive path does not block on the child");
+	assert.match(h.text(), /The result is posted into this session/);
+	assert.equal(registry.list().length, 1);
+	await registry.cancelAll("abort");
+});
+
+test("/delegate writes to stdout when the session has no UI", async (t) => {
+	delegateEnv(t, { name: "print" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, { mode: "print" });
+	const written = captureStdout(t);
+	await h.run("a completed goal");
+	assert.match(written(), /delegate started/, "a print session gets the line, not a notification");
+	assert.equal(h.notes.length, 0, "and no UI notification");
+});
+
+test("/delegate clears its footer when the session shuts down", async (t) => {
+	delegateEnv(t, { name: "shutdown" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	await h.run("a completed goal");
+	await h.shutdown({ reason: "quit" });
+	assert.equal(h.statuses.at(-1), undefined, "the status is cleared, not left stale");
+	assert.equal(h.widgets.at(-1), undefined, "the widget is cleared too");
 });

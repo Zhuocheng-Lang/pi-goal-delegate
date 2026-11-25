@@ -6,6 +6,10 @@
  * emitted a JSON event stream and sealed a verdict. Behaviour comes from
  * PI_DELEGATE_FAKE so one fixture covers complete, limit, crash, and a child
  * whose grandchild must be contained after cancellation.
+ *
+ * Modes: complete (default), limit, crash, noop, nap, stubborn.
+ * nap exits on SIGTERM; stubborn ignores it, so only the fence can end it. That
+ * difference is what makes the cancellation grace period observable.
  */
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
@@ -14,7 +18,9 @@ const spec = JSON.parse(readFileSync(process.env.PI_DELEGATE_SPEC, "utf8"));
 const mode = process.env.PI_DELEGATE_FAKE || "complete";
 const resultPath = spec.resultPath;
 const startedAt = Date.now();
-const NAP_SECONDS = "31337";
+// Ten minutes: long enough to outlive any test that watches it, short enough
+// that a runner killed mid-suite does not leave a process behind for hours.
+const NAP_SECONDS = "600";
 
 function emit(record) {
   process.stdout.write(JSON.stringify(record) + "\n");
@@ -52,19 +58,34 @@ function writeResult(status, summary, evidence, turns) {
 
 emit({ type: "session", version: 3, id: "fake-session", cwd: process.cwd(), timestamp: new Date().toISOString() });
 emit({ type: "agent_start" });
+// What the child actually received in its environment, so a test can see the
+// difference between an inherited variable and a withheld one.
+emit({ type: "env_probe", secret: process.env.DELEGATE_TEST_SECRET ?? null });
 
 if (mode === "crash") {
   process.stderr.write("fake-pi: provider exploded\n");
   process.exit(3);
 }
 
-if (mode === "nap") {
+// Exit 0 with no verdict at all: a protocol violation the parent must not read
+// as success just because the exit code was clean.
+if (mode === "noop") {
+  process.exit(0);
+}
+
+if (mode === "nap" || mode === "stubborn") {
   emit({ type: "turn_start" });
   emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep " + NAP_SECONDS } });
   // A grandchild that outlives its parent: the case the fence exists for.
   const grandchild = spawn("sleep", [NAP_SECONDS], { stdio: "ignore" });
-  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "napping" }], usage: usage(1) } });
-  process.on("SIGTERM", () => process.exit(143));
+  emit({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: mode + "ing" }], usage: usage(1) },
+  });
+  // nap cooperates with SIGTERM, so a graceful cancel finishes inside the grace
+  // period. stubborn does not, so the grace period has to run out first.
+  if (mode === "nap") process.on("SIGTERM", () => process.exit(143));
+  else process.on("SIGTERM", () => undefined);
   setInterval(() => {
     if (grandchild.exitCode !== null) return;
   }, 1000);

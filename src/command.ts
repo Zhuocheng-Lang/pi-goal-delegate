@@ -13,15 +13,17 @@
  * against the session directory rather than this process's working directory.
  */
 
-import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
+import { readTail } from "./events.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle } from "./run.ts";
 
 const STATUS_KEY = "delegate";
 const WIDGET_KEY = "delegate";
+/** Enough of the child stderr to show the last forty lines from the end. */
+const LOG_TAIL_BYTES = 64 * 1024;
 
 export interface DelegateCommandOptions {
 	/** The registry of the session this command runs in. */
@@ -222,8 +224,8 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		emit(ctx, runId ? (registry.describe(runId) ?? "No such run.") : "No matching run.");
 	};
 
-	/** /delegate log: the tail of the child stderr. */
-	const tailLog = (ctx: ExtensionCommandContext, target: string) => {
+	/** /delegate log: the tail of the child stderr, read from the end. */
+	const tailLog = async (ctx: ExtensionCommandContext, target: string) => {
 		const registry = options.registryFor(ctx);
 		const runId = targetRun(registry, target);
 		const handle: RunHandle | undefined = runId ? registry.get(runId) : undefined;
@@ -232,7 +234,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			return;
 		}
 		try {
-			const log = readFileSync(join(handle.runDir, "child.log"), "utf8").trim();
+			const log = (await readTail(join(handle.runDir, "child.log"), LOG_TAIL_BYTES)).trim();
 			emit(ctx, log ? log.split("\n").slice(-40).join("\n") : "(no child stderr)");
 		} catch {
 			emit(ctx, "(no child log yet)");

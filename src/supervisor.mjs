@@ -11,8 +11,9 @@
  * - the cap is a logging policy: past it we keep draining and discard the rest,
  *   because a reader that stops reading turns a full pipe into a hung child
  * - exit.json is sealed atomically after the child closes, always
- * - fd 3 is the owner watch: EOF means the owning Pi died and the tree must go;
- *   the single line 'release' means ownership moved and the tree must live
+ * - fd 3 is the owner watch: EOF means the owning Pi died and the tree must go.
+ *   There is no in-band release: ownership never moves between processes while
+ *   a run is live, so EOF is the whole protocol
  *
  * Usage: node supervisor.mjs <runDir> <capBytes> <watch 0|1> <cwd>
  */
@@ -32,7 +33,9 @@ const cwd = cwdArgument || process.cwd();
 function writeJsonAtomic(name, value) {
 	const path = join(dir, name);
 	const temporary = path + "." + process.pid + ".tmp";
-	writeFileSync(temporary, JSON.stringify(value));
+	// 0600: the run record holds the goal, the context note, and the child's
+	// output. On a shared machine it is the user's own source.
+	writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
 	renameSync(temporary, path);
 }
 
@@ -61,8 +64,8 @@ try {
 	process.exit(1);
 }
 
-const stdout = createWriteStream(join(dir, "child.jsonl"), { flags: "a" });
-const stderr = createWriteStream(join(dir, "child.log"), { flags: "a" });
+const stdout = createWriteStream(join(dir, "child.jsonl"), { flags: "a", mode: 0o600 });
+const stderr = createWriteStream(join(dir, "child.log"), { flags: "a", mode: 0o600 });
 for (const stream of [stdout, stderr]) stream.on("error", () => undefined);
 
 const logged = { stdout: 0, stderr: 0 };
@@ -110,7 +113,6 @@ try {
 child.stdout.on("data", (chunk) => append("stdout", chunk));
 child.stderr.on("data", (chunk) => append("stderr", chunk));
 
-let released = !watch;
 let settled = false;
 let killTimer;
 let owner;
@@ -145,20 +147,11 @@ function terminateTree() {
 if (watch) {
 	const ownerStream = createReadStream("", { fd: 3, autoClose: true });
 	owner = ownerStream;
-	let control = "";
-	ownerStream.on("data", (chunk) => {
-		control += chunk.toString("utf8");
-		if (!control.includes("release")) return;
-		released = true;
-		if (killTimer) clearTimeout(killTimer);
-		ownerStream.destroy();
-	});
-	ownerStream.on("end", () => {
-		if (!released) terminateTree();
-	});
-	ownerStream.on("error", () => {
-		if (!released) terminateTree();
-	});
+	// Resume, or the stream stays paused and 'end' never arrives: a paused stream
+	// is only read on demand, and nothing here demands anything.
+	ownerStream.on("end", terminateTree);
+	ownerStream.on("error", terminateTree);
+	ownerStream.resume();
 }
 
 function closeStream(stream) {

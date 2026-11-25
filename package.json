@@ -58,8 +58,9 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 tests/",
-    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/",
+    "test:coverage": "node --test --experimental-test-coverage tests/",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "verify": "pnpm run typecheck && pnpm test"
   }
 }

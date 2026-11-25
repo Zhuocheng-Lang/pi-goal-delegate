@@ -46,6 +46,7 @@ import {
 	ensureRunDir,
 	mergeTools,
 	readJson,
+	readRunJson,
 	runPaths,
 	spawnSupervisor,
 	writeJsonAtomic,
@@ -150,6 +151,12 @@ export interface StartRequest {
 	isolated?: boolean;
 	/** Bounded wait for an immediate settle. 0 returns the handle at once. */
 	inlineSettleMs?: number;
+	/**
+	 * Called once admission is real: spec on disk, supervisor spawned, watcher
+	 * running. A registry uses it to register the handle before the inline wait,
+	 * so a run is visible and claimable while that wait is still open.
+	 */
+	onAdmitted?: (handle: RunHandle) => void;
 	/** Tools active in the parent, used to keep codemode callable in the child. */
 	parentActiveTools?: readonly string[];
 	onProgress?: (progress: RunProgress, status: RunStatus) => void;
@@ -163,6 +170,8 @@ export interface RunHandle {
 	status: RunStatus;
 	/** The goal exactly as the child received it. */
 	readonly goal: string;
+	/** session runs die with the session; workspace runs outlive Pi. */
+	readonly scope: RunScope;
 	readonly maxTurns: number;
 	readonly model?: string;
 	readonly progress: RunProgress;
@@ -171,7 +180,8 @@ export interface RunHandle {
 	/** This process holds the owner descriptor and may reap the run. */
 	readonly canReap: boolean;
 	readonly done: Promise<RunOutcome>;
-	cancel: (reason?: "abort" | "timeout") => Promise<RunOutcome>;
+	/** Stop the run. graceMs is the window between the graceful signal and the fence. */
+	cancel: (reason?: "abort" | "timeout", graceMs?: number) => Promise<RunOutcome>;
 }
 
 function newRunId(): string {
@@ -392,9 +402,16 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number): void {
 	const progress = handle.progress;
 	const tailer = new LiveTail(paths.events, progress, readRange, startOffset);
 	runtime.tailer = tailer;
+	// One poll at a time. A large log, or the fence that follows a dead
+	// supervisor, can outlast the tick; two overlapping polls would read the same
+	// bytes twice and fence the same tree twice.
+	let polling = false;
 	const tick = setInterval(() => {
+		if (polling) return;
+		polling = true;
 		void (async () => {
-			if (runtime.finalized) return;
+			try {
+				if (runtime.finalized) return;
 			const before = progress.turns + progress.usage.totalTokens + progress.toolCalls;
 			const tail = await tailer.poll();
 			const after = progress.turns + progress.usage.totalTokens + progress.toolCalls;
@@ -415,6 +432,9 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number): void {
 			if (runtime.identity && !identityAlive(runtime.identity) && Date.now() - runtime.lastProgressAt > 2000) {
 				await fence({ tag: runtime.spec.runId, identities: [runtime.identity], groups: runtime.groups, deadlineMs: 2000 });
 				await finalize(runtime, handle);
+			}
+			} finally {
+				polling = false;
 			}
 		})();
 	}, TICK_MS);
@@ -472,13 +492,15 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 		paths,
 		status: "starting",
 		goal: spec.goal,
+		scope: spec.scope,
 		maxTurns: spec.maxTurns,
 		model: spec.model,
 		progress,
 		startedAt: spec.createdAt,
 		canReap: true,
 		done,
-		cancel: (reason: "abort" | "timeout" = "abort") => cancelRun(runtime, handle, reason),
+		cancel: (reason: "abort" | "timeout" = "abort", graceMs?: number) =>
+			cancelRun(runtime, handle, reason, graceMs),
 	};
 
 	let spawned: ReturnType<typeof spawnSupervisor>;
@@ -497,16 +519,38 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 	}
 
 	// The supervisor writes pid.json itself. Reading the identity from the live
-	// pid is equivalent and skips a race with its first write.
-	for (let attempt = 0; attempt < 20; attempt += 1) {
-		const identity = processIdentity(spawned.child.pid ?? 0);
-		if (identity) {
-			runtime.identity = identity;
-			break;
+	// pid is equivalent and skips a race with its first write. Without procfs
+	// there is nothing to read, so the wait is skipped rather than paid for.
+	if (supportsFence()) {
+		for (let attempt = 0; attempt < 20; attempt += 1) {
+			const identity = processIdentity(spawned.child.pid ?? 0);
+			if (identity) {
+				runtime.identity = identity;
+				break;
+			}
+			await sleep(10);
 		}
-		await sleep(10);
 	}
 	runtime.owner = spawned.owner;
+	// Procfs is the primary liveness proof. A supervisor that dies without
+	// sealing its exit record still has to be caught where procfs is missing, so
+	// the supervisor process handle is watched as well. It is a fallback, not a
+	// replacement: on Linux the start time disambiguates a reused pid.
+	spawned.child.once("exit", () => {
+		const timer = setTimeout(() => {
+			if (runtime.finalized || existsSync(paths.exit)) return;
+			void (async () => {
+				await fence({
+					tag: runId,
+					identities: runtime.identity ? [runtime.identity] : [],
+					groups: runtime.groups,
+					deadlineMs: 2000,
+				});
+				await finalize(runtime, handle);
+			})();
+		}, 500);
+		timer.unref?.();
+	});
 	const pgid = spawned.child.pid ? pgidOf(spawned.child.pid) : undefined;
 	if (pgid && runtime.identity) runtime.groups.push({ pgid, since: runtime.identity.start });
 
@@ -532,13 +576,19 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 	handle.status = "running";
 
 	watch(runtime, handle, 0);
+	request.onAdmitted?.(handle);
 
+	// The window is a deadline, not a timer that outlives it: when the run
+	// settles first the timeout is cleared, so nothing keeps the process awake
+	// for the rest of the budget.
 	const inlineSettleMs = Math.min(Math.max(0, request.inlineSettleMs ?? 1000), INLINE_LIMIT_MS);
 	if (inlineSettleMs > 0) {
-		const settled = await Promise.race([
-			done.then(() => true),
-			sleep(inlineSettleMs).then(() => false),
-		]);
+		let expired;
+		const window = new Promise<false>((resolve) => {
+			expired = setTimeout(() => resolve(false), inlineSettleMs);
+		});
+		const settled = await Promise.race([done.then(() => true), window]);
+		clearTimeout(expired);
 		if (settled && handle.outcome) handle.outcome.settledInline = true;
 	}
 	return handle;
@@ -614,13 +664,15 @@ export async function attachRun(
 		paths,
 		status: alive ? "running" : "starting",
 		goal: spec.goal,
+		scope: spec.scope,
 		maxTurns: spec.maxTurns,
 		model: spec.model,
 		progress,
 		startedAt: spec.createdAt,
 		canReap: true,
 		done,
-		cancel: (reason: "abort" | "timeout" = "abort") => cancelRun(runtime, handle, reason),
+		cancel: (reason: "abort" | "timeout" = "abort", graceMs?: number) =>
+			cancelRun(runtime, handle, reason, graceMs),
 	};
 	if (existsSync(paths.exit)) {
 		await finalize(runtime, handle);
@@ -634,15 +686,15 @@ export async function attachRun(
 }
 
 export function readOutcomeFile(runId: string): RunOutcome | undefined {
-	return readJson<RunOutcome>(runPaths(runId).outcome);
+	return readRunJson<RunOutcome>(runId, "outcome.json");
 }
 
 export function readMetaFile(runId: string): RunMetaRecord | undefined {
-	return readJson<RunMetaRecord>(runPaths(runId).meta);
+	return readRunJson<RunMetaRecord>(runId, "meta.json");
 }
 
 export function readSpecFile(runId: string): RunSpec | undefined {
-	return readJson<RunSpec>(runPaths(runId).spec);
+	return readRunJson<RunSpec>(runId, "spec.json");
 }
 
 export function readEventLog(paths: RunPaths): string {
