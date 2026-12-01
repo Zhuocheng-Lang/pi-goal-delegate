@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -427,7 +427,9 @@ test("gates: delegate_start with a worktree runs the child in its own checkout",
 	const outcome = handle.outcome;
 	assert.equal(outcome?.status, "complete");
 	assert.equal(outcome?.worktree?.branch, "delegate/" + handle.runId);
-	assert.equal(outcome?.worktree?.repo, repo);
+	// git reports the resolved repository root, and on macOS /var is a symlink to
+	// /private/var, so the comparison goes through realpath on both sides.
+	assert.equal(outcome?.worktree?.repo, realpathSync(repo));
 	assert.equal(outcome?.worktree?.path, worktreePath(handle.runId));
 	// The child ran in the checkout, not in the shared tree.
 	const spec = JSON.parse(readFileSync(runPaths(handle.runId).spec, "utf8"));
@@ -450,7 +452,7 @@ test("gates: a worktree gives the child its own checkout and records it", { skip
 		spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "one"], { cwd: repo }).status,
 		0,
 	);
-	assert.equal(repositoryRoot(repo), repo);
+	assert.equal(repositoryRoot(repo), realpathSync(repo));
 
 	const runId = "dl_worktree_01";
 	const worktree = createWorktree(runId, repo);
