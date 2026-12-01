@@ -14,7 +14,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { delegateRoot } from "./spawn.ts";
 
@@ -24,6 +24,21 @@ export interface WorktreeRef {
 	branch: string;
 	/** The repository the worktree was added to. */
 	repo: string;
+	/** Commit from which the delegation started. */
+	base?: string;
+}
+
+export interface WorktreeIntegration {
+	base?: string;
+	head: string;
+	clean: boolean;
+	status: string;
+	diffStat: string;
+	patchPath?: string;
+	applyCommand?: string;
+	checkCommand?: string;
+	applyCheck?: { ok: boolean; output: string };
+	error?: string;
 }
 
 export interface GitResult {
@@ -37,6 +52,23 @@ export function git(args: readonly string[], cwd: string): GitResult {
 	return {
 		ok: result.status === 0,
 		stdout: (result.stdout ?? "").trim(),
+		stderr: (result.stderr ?? "").trim() || (result.error ? String(result.error) : ""),
+	};
+}
+
+/**
+ * `git status --porcelain`, with its leading spaces intact.
+ *
+ * The porcelain format is positional: `" M path"` is an unstaged change and
+ * `"M  path"` is a staged one. Trimming the output - which the ordinary helper
+ * does, because a diff stat has no meaningful edge whitespace - rewrote the
+ * first entry of every report into a different status than git wrote.
+ */
+function gitStatus(cwd: string): GitResult {
+	const result = spawnSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8", timeout: 60_000, windowsHide: true });
+	return {
+		ok: result.status === 0,
+		stdout: (result.stdout ?? "").replace(/\s+$/u, ""),
 		stderr: (result.stderr ?? "").trim() || (result.error ? String(result.error) : ""),
 	};
 }
@@ -77,7 +109,8 @@ export function createWorktree(runId: string, cwd: string): WorktreeRef {
 	if (!added.ok) {
 		throw new Error(`worktree: git worktree add failed: ${added.stderr || added.stdout || "unknown error"}`);
 	}
-	return { path, branch, repo };
+	const base = git(["rev-parse", "HEAD"], path).stdout || undefined;
+	return { path, branch, repo, base };
 }
 
 /**
@@ -88,9 +121,80 @@ export function createWorktree(runId: string, cwd: string): WorktreeRef {
  */
 export function removeWorktree(worktree: WorktreeRef): boolean {
 	if (!existsSync(worktree.path)) return false;
-	const status = git(["status", "--porcelain"], worktree.path);
+	const status = gitStatus(worktree.path);
 	if (!status.ok || status.stdout !== "") return false;
 	return git(["worktree", "remove", "--force", worktree.path], worktree.repo).ok;
+}
+
+function shellQuote(value: string): string {
+	return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+}
+
+/**
+ * Export the child's committed and uncommitted work without committing it.
+ * Untracked files are appended as no-index patches, so a dirty checkout remains
+ * a first-class deliverable rather than an invisible part of the result.
+ */
+export function exportWorktreeIntegration(worktree: WorktreeRef, runDir: string): WorktreeIntegration {
+	const head = git(["rev-parse", "HEAD"], worktree.path).stdout;
+	const status = gitStatus(worktree.path);
+	const base = worktree.base;
+	const integration: WorktreeIntegration = {
+		base,
+		head,
+		clean: status.ok && status.stdout === "",
+		status: status.stdout,
+		diffStat: base ? git(["diff", "--stat", base], worktree.path).stdout : "",
+	};
+	if (!head || !status.ok) {
+		integration.error = status.stderr || "cannot read the worktree HEAD";
+		return integration;
+	}
+	try {
+		let patch = "";
+		if (base) {
+			const tracked = spawnSync("git", ["diff", "--binary", "--full-index", base], {
+				cwd: worktree.path,
+				encoding: "utf8",
+				timeout: 60_000,
+				maxBuffer: 64 * 1024 * 1024,
+				windowsHide: true,
+			});
+			if (tracked.status !== 0) throw new Error(tracked.stderr || "git diff failed");
+			patch += tracked.stdout;
+		}
+		const untracked = spawnSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+			cwd: worktree.path,
+			encoding: "utf8",
+			timeout: 60_000,
+			maxBuffer: 16 * 1024 * 1024,
+			windowsHide: true,
+		});
+		if (untracked.status !== 0) throw new Error(untracked.stderr || "git ls-files failed");
+		for (const file of untracked.stdout.split("\0").filter(Boolean)) {
+			const addition = spawnSync("git", ["diff", "--binary", "--no-index", "--", "/dev/null", file], {
+				cwd: worktree.path,
+				encoding: "utf8",
+				timeout: 60_000,
+				maxBuffer: 64 * 1024 * 1024,
+				windowsHide: true,
+			});
+			if (addition.status !== 0 && addition.status !== 1) throw new Error(addition.stderr || `cannot export ${file}`);
+			patch += addition.stdout;
+		}
+		if (patch.trim()) {
+			const patchPath = join(runDir, "changes.patch");
+			writeFileSync(patchPath, patch, { mode: 0o600 });
+			integration.patchPath = patchPath;
+			integration.applyCommand = `git apply --3way ${shellQuote(patchPath)}`;
+			integration.checkCommand = `git apply --check ${shellQuote(patchPath)}`;
+			const check = git(["apply", "--check", patchPath], worktree.repo);
+			integration.applyCheck = { ok: check.ok, output: check.stderr || check.stdout };
+		}
+	} catch (error) {
+		integration.error = String(error);
+	}
+	return integration;
 }
 
 /** Whether cleanup is enabled for this process. */

@@ -30,6 +30,7 @@ import {
 	type BudgetLimits,
 	type BudgetVerdict,
 	type ContainmentVerdict,
+	type JsonValue,
 	type RunProgress,
 	type RunScope,
 	type RunSpec,
@@ -55,6 +56,7 @@ import {
 } from "./identity.ts";
 import {
 	buildChildCommand,
+	childEnvironment,
 	describeRead,
 	ensureRunDir,
 	isRunId,
@@ -72,7 +74,14 @@ import {
 	appendJsonLine,
 } from "./spawn.ts";
 import { runVerification } from "./verify.ts";
-import { createWorktree, removeWorktree, worktreeCleanupEnabled, type WorktreeRef } from "./worktree.ts";
+import {
+	createWorktree,
+	exportWorktreeIntegration,
+	removeWorktree,
+	worktreeCleanupEnabled,
+	type WorktreeIntegration,
+	type WorktreeRef,
+} from "./worktree.ts";
 
 const TICK_MS = 250;
 const INLINE_LIMIT_MS = 10_000;
@@ -87,6 +96,9 @@ export interface ChildResult {
 	evidence?: string;
 	/** What the parent must provide. Only a blocked verdict carries one. */
 	needs?: string;
+	result?: import("./contract.ts").JsonValue;
+	/** The child's successful completion gate, before the parent's independent check. */
+	childVerification?: VerificationRecord;
 	turns?: number;
 	maxTurns?: number;
 	toolCalls?: number;
@@ -169,6 +181,12 @@ export interface RunOutcome {
 	evidence?: string;
 	/** What the child needs in order to continue. Set only for a blocked run. */
 	needs?: string;
+	/** Structured JSON returned to the parent or a codemode orchestrator. */
+	result?: JsonValue;
+	/** The successful child-side gate; `verification` below is the parent's recheck. */
+	childVerification?: VerificationRecord;
+	/** Previous run whose session and worktree this run continues. */
+	resumedFrom?: string;
 	/**
 	 * What the parent proved about the completion claim.
 	 *
@@ -190,6 +208,8 @@ export interface RunOutcome {
 	logCapReached?: boolean;
 	settledInline?: boolean;
 	worktree?: WorktreeRef;
+	/** Diff, patch, and apply-check for integrating an isolated checkout. */
+	integration?: WorktreeIntegration;
 	error?: string;
 }
 
@@ -200,6 +220,12 @@ export interface StartRequest {
 	maxTurns: number;
 	timeoutMinutes: number;
 	maxCostUsd?: number;
+	resultSchema?: Record<string, unknown>;
+	/** Absolute position and maximum for this delegation tree. */
+	depth?: number;
+	maxDepth?: number;
+	/** A parent run's deadline, which a nested run may not exceed. */
+	parentDeadline?: number;
 	model?: string;
 	modelSource: RunSpec["modelSource"];
 	thinking: string;
@@ -254,7 +280,7 @@ export interface RunHandle {
 	cancel: (reason?: KillReason, graceMs?: number) => Promise<RunOutcome>;
 }
 
-type KillReason = "abort" | "timeout" | "limit";
+type KillReason = "abort" | "timeout" | "limit" | "no_progress";
 
 function newRunId(): string {
 	return `dl_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
@@ -298,6 +324,7 @@ function statusFrom(killReason: Runtime["killReason"], result: ChildResult | und
 	if (killReason === "timeout") return "timeout";
 	if (killReason === "limit") return "limit";
 	if (killReason === "abort") return "aborted";
+	if (killReason === "no_progress") return "no_progress";
 	if (result?.status && result.status !== "stopped" && isTerminal(result.status as RunStatus)) {
 		return result.status as RunStatus;
 	}
@@ -408,6 +435,9 @@ async function seal(runtime: Runtime, handle: RunHandle): Promise<RunOutcome> {
 
 	const { verified, verification } = await verifyClaim(runtime, status, result);
 	status = verifiedStatus(status, verified);
+	const integration = runtime.spec.worktree
+		? exportWorktreeIntegration(runtime.spec.worktree, runtime.paths.dir)
+		: undefined;
 
 	const outcome: RunOutcome = {
 		version: 1,
@@ -422,6 +452,9 @@ async function seal(runtime: Runtime, handle: RunHandle): Promise<RunOutcome> {
 		summary: runtime.killDetail ?? summarize(result, handle.progress, exit),
 		evidence: result?.evidence?.trim() || undefined,
 		needs: result?.needs?.trim() || undefined,
+		result: result?.result,
+		childVerification: result?.childVerification,
+		resumedFrom: runtime.spec.resumedFrom,
 		verified,
 		verification,
 		sessionFile: result?.sessionFile,
@@ -435,6 +468,7 @@ async function seal(runtime: Runtime, handle: RunHandle): Promise<RunOutcome> {
 		leakedPids: runtime.leakedPids,
 		logCapReached: state.kind === "ok" && (state.value.capped?.length ?? 0) > 0,
 		worktree: runtime.spec.worktree,
+		integration,
 		error: result?.error ?? exit?.error,
 	};
 	writeJsonAtomic(runtime.paths.outcome, outcome);
@@ -477,6 +511,7 @@ async function verifyClaim(
 		command: runtime.spec.verify.command,
 		cwd: runtime.spec.cwd,
 		timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_VERIFY_TIMEOUT_MS,
+		env: childEnvironment({}),
 	});
 	// A timed-out or unspawnable command is not a pass. `exitCode === 0` is.
 	const passed = !verification.timedOut && verification.exitCode === 0;
@@ -588,7 +623,10 @@ function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {
 		context: request.context,
 		maxTurns: request.maxTurns,
 		timeoutMinutes: request.timeoutMinutes,
-		deadline: Date.now() + request.timeoutMinutes * 60_000,
+		deadline: Math.min(
+			Date.now() + request.timeoutMinutes * 60_000,
+			request.parentDeadline ?? Number.POSITIVE_INFINITY,
+		),
 		resultPath: paths.result,
 		inboxPath: paths.inbox,
 		model: request.model,
@@ -599,8 +637,12 @@ function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {
 		scope: request.scope,
 		sessionId: request.sessionId,
 		isolated: request.isolated,
+		resultSchema: request.resultSchema,
+		depth: request.depth ?? 0,
+		maxDepth: request.maxDepth ?? 0,
 		verify: request.verify,
 		resumeSession: request.resumeFrom,
+		resumedFrom: request.resumeFrom,
 		maxCostUsd: Math.max(0, request.maxCostUsd ?? DEFAULT_MAX_COST_USD),
 		createdAt: Date.now(),
 	};
@@ -613,10 +655,10 @@ function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {
  * file another process appends to. Reading it incrementally is what turns a
  * durable log into a live turn count, a live cost, and a runaway net.
  */
-function watch(runtime: Runtime, handle: RunHandle, startOffset: number): void {
+function watch(runtime: Runtime, handle: RunHandle, startOffset: number, sourcePath: string): void {
 	const { paths } = runtime;
 	const progress = handle.progress;
-	const tailer = new LiveTail(paths.events, progress, readRange, startOffset);
+	const tailer = new LiveTail(sourcePath, progress, readRange, startOffset);
 	runtime.tailer = tailer;
 	// One poll at a time. A large log, or the fence that follows a dead
 	// supervisor, can outlast the tick; two overlapping polls would read the same
@@ -643,6 +685,11 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number): void {
 									: "running";
 					handle.status = live;
 					runtime.onProgress?.(progress, live);
+				}
+				if (progress.noProgressReason && !runtime.killReason) {
+					runtime.killDetail = progress.noProgressReason;
+					await cancelRun(runtime, handle, "no_progress");
+					return;
 				}
 				// The parent's share of the budget: the same limits the child
 				// enforces, plus a grace, so this is a runaway net rather than a
@@ -699,10 +746,14 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 	// a silent fall back to the shared tree.
 	let worktree: WorktreeRef | undefined;
 	if (request.worktree) worktree = createWorktree(runId, request.cwd);
+	const resumeSession = resolveResume(request.resumeFrom);
+	if (!request.worktree && request.resumeFrom && isRunId(request.resumeFrom)) {
+		const previous = readSpecFile(request.resumeFrom);
+		if (previous?.worktree && existsSync(previous.worktree.path)) worktree = previous.worktree;
+	}
 	const cwd = worktree?.path ?? request.cwd;
 	const paths = runPaths(runId);
 	ensureRunDir(paths);
-	const resumeSession = resolveResume(request.resumeFrom);
 	const tools = mergeTools(request.tools, request.parentActiveTools ?? []);
 	const draft = buildSpec(runId, request, cwd);
 	const child = buildChildCommand({
@@ -837,7 +888,7 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 	writeJsonAtomic(paths.meta, meta);
 	handle.status = "running";
 
-	watch(runtime, handle, 0);
+	watch(runtime, handle, 0, paths.control);
 	request.onAdmitted?.(handle);
 
 	// The window is a deadline, not a timer that outlives it: when the run
@@ -909,9 +960,20 @@ export function formatOutcome(outcome: RunOutcome): string {
 	// A blocked run has no evidence and no result: it has a request. Printing that
 	// request under "Evidence:" told the parent the opposite of what it was.
 	if (outcome.needs) lines.push("", `Needs: ${outcome.needs}`);
+	if (outcome.result !== undefined) lines.push("", `Result: ${JSON.stringify(outcome.result)}`);
 	lines.push("", verificationLine(outcome));
 	if (outcome.sessionFile) lines.push(`Child session: ${outcome.sessionFile}`);
 	if (outcome.worktree) lines.push(`Worktree: ${outcome.worktree.path} (branch ${outcome.worktree.branch})`);
+	if (outcome.integration) {
+		if (outcome.integration.diffStat) lines.push("", "Diff stat:", outcome.integration.diffStat);
+		if (outcome.integration.status) lines.push("", "Worktree status:", outcome.integration.status);
+		if (outcome.integration.patchPath) {
+			lines.push(`Patch: ${outcome.integration.patchPath}`);
+			lines.push(`Apply check: ${outcome.integration.applyCheck?.ok ? "passed" : "failed"}`);
+			if (outcome.integration.applyCommand) lines.push(`Apply with: ${outcome.integration.applyCommand}`);
+		}
+		if (outcome.integration.error) lines.push(`Worktree integration error: ${outcome.integration.error}`);
+	}
 	if (outcome.containmentVerdict) lines.push(`Containment: ${containmentLine(outcome)}`);
 	if (outcome.leakedPids?.length) lines.push(`WARNING: descendants survived cancellation: ${outcome.leakedPids.join(", ")}`);
 	lines.push(`Run record: ${outcome.runDir}`);
@@ -953,9 +1015,10 @@ export async function progressOf(paths: RunPaths): Promise<{ progress: RunProgre
 	const progress = emptyProgress();
 	let bytes = 0;
 	try {
-		const size = (await stat(paths.events)).size;
+		const source = existsSync(paths.control) ? paths.control : paths.events;
+		const size = (await stat(source)).size;
 		if (size <= 0) return { progress, bytes };
-		const buffer = await readRange(paths.events, 0, size);
+		const buffer = await readRange(source, 0, size);
 		foldText(buffer.toString("utf8"), progress);
 		bytes = buffer.length;
 	} catch {
@@ -1038,7 +1101,7 @@ export async function attachRun(
 		return { kind: "sealed", handle };
 	}
 	if (alive) {
-		watch(runtime, handle, bytes);
+		watch(runtime, handle, bytes, existsSync(paths.control) ? paths.control : paths.events);
 		return { kind: "attached", handle };
 	}
 	if (!observable) {

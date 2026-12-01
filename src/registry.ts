@@ -14,6 +14,7 @@
 import { closeSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+	COMPLETION_MESSAGE_LIMIT,
 	DEFAULT_MAX_COST_USD,
 	DEFAULT_MAX_LIVE,
 	formatDuration,
@@ -75,6 +76,11 @@ export interface RegistryHost {
 	thinking: string;
 	parentModel?: string;
 	activeTools: readonly string[];
+	/** Ambient delegation-tree limits when this registry lives inside a child. */
+	depth?: number;
+	maxDepth?: number;
+	deadline?: number;
+	maxCostUsd?: number;
 	/** Inject a message that participates in the model's context. */
 	deliver: (message: { content: string; summary: string; runIds: string[] }) => void;
 	/** Redraw the footer for one registry. Called on settle, so no status goes stale. */
@@ -102,6 +108,9 @@ export interface StartOptions {
 	worktree?: boolean;
 	/** Cumulative spend cap in USD. Defaults to PI_DELEGATE_MAX_COST_USD. */
 	maxCostUsd?: number;
+	resultSchema?: Record<string, unknown>;
+	/** Maximum absolute delegation depth for the new run tree. */
+	maxDepth?: number;
 	/** TUI hook: called when live progress changes. */
 	onProgress?: (progress: RunProgress, status: RunStatus) => void;
 }
@@ -263,6 +272,8 @@ export function holderAlive(holder: ClaimHolder): boolean {
 
 export class RunRegistry {
 	private readonly handles = new Map<string, RunHandle>();
+	/** Starts admitted synchronously but not yet registered as handles. */
+	private reserved = 0;
 	private readonly claims = new Map<string, number>();
 	private readonly held = new Map<string, RunOutcome>();
 	private queue: RunOutcome[] = [];
@@ -313,10 +324,40 @@ export class RunRegistry {
 	 * environment per call, so a host can raise it without a reload.
 	 */
 	async start(options: StartOptions): Promise<RunHandle> {
+		const inheritedMaxDepth = this.host.maxDepth ?? 0;
+		const requestedMaxDepth = options.maxDepth ?? inheritedMaxDepth;
+		if (this.host.depth !== undefined && requestedMaxDepth > inheritedMaxDepth) {
+			throw new Error(`maxDepth must be at most ${inheritedMaxDepth} in this delegation.`);
+		}
+		const inheritedCost = this.host.maxCostUsd ?? 0;
+		const spendCap = options.maxCostUsd ?? (this.host.depth !== undefined ? inheritedCost : maxCostUsd());
+		if (this.host.depth !== undefined && inheritedCost > 0 && (spendCap <= 0 || spendCap > inheritedCost)) {
+			throw new Error(`maxCostUsd must be greater than 0 and at most ${inheritedCost} in this delegation.`);
+		}
+		options = { ...options, maxDepth: requestedMaxDepth, maxCostUsd: spendCap };
 		const live = maxLive();
-		if (this.runningCount >= live) {
+		if (this.runningCount + this.reserved >= live) {
 			throw new Error(this.admissionRefusal(live));
 		}
+		this.reserved += 1;
+		// The reservation covers the window between the gate and the handle
+		// appearing in `handles`. Once it appears, `runningCount` counts the run:
+		// holding both would charge one run two slots for its whole inline window
+		// and refuse a start the limit still allows.
+		let reserved = true;
+		const releaseReservation = () => {
+			if (!reserved) return;
+			reserved = false;
+			this.reserved -= 1;
+		};
+		try {
+			return await this.startReserved(options, releaseReservation);
+		} finally {
+			releaseReservation();
+		}
+	}
+
+	private async startReserved(options: StartOptions, releaseReservation: () => void): Promise<RunHandle> {
 		const onProgress = options.onProgress;
 		const request: StartRequest = {
 			goal: options.goal,
@@ -325,6 +366,10 @@ export class RunRegistry {
 			maxTurns: options.maxTurns,
 			timeoutMinutes: options.timeoutMinutes,
 			maxCostUsd: options.maxCostUsd ?? maxCostUsd(),
+			resultSchema: options.resultSchema,
+			depth: (this.host.depth ?? -1) + 1,
+			maxDepth: options.maxDepth ?? 0,
+			parentDeadline: this.host.deadline,
 			verify: options.verify,
 			resumeFrom: options.resumeFrom,
 			worktree: options.worktree,
@@ -349,6 +394,8 @@ export class RunRegistry {
 				// bounded inline window is still open.
 				this.handles.set(handle.runId, handle);
 				this.claim([handle.runId]);
+				// Admitted is now counted by `runningCount`.
+				releaseReservation();
 			},
 		};
 		const handle = await startRun(request);
@@ -560,31 +607,40 @@ export class RunRegistry {
 			return;
 		}
 		for (const outcome of pending) this.delivered.add(outcome.runId);
-		const lines: string[] = [];
-		for (const outcome of pending) {
-			const usage = formatUsage(outcome.usage);
-			const head = [
-				outcome.runId,
-				outcome.status,
-				`${outcome.turns} turns`,
-				formatDuration(outcome.durationMs),
-				usage,
-			].filter(Boolean).join(" · ");
-			lines.push(`- ${head}`);
-			lines.push(`  goal: ${shortGoal(outcome.goal, 100)}`);
-			if (outcome.summary) lines.push(`  result: ${shortGoal(outcome.summary, 400)}`);
-			if (outcome.evidence) lines.push(`  evidence: ${shortGoal(outcome.evidence, 400)}`);
-		}
-		const content = [
+		const runIds = pending.map((outcome) => outcome.runId);
+		const detailed = [
 			"# Delegation settled",
 			"",
-			...lines,
-			"",
-			`Call delegate_await({ runIds: [${pending.map((outcome) => JSON.stringify(outcome.runId)).join(", ")}] }) for the full outcome, or read the run record under ${delegateRoot()}.`,
-		].join("\n");
+			...pending.map((outcome) => `## ${outcome.runId}\n${formatOutcome(outcome)}`),
+		].join("\n\n");
+		let content = detailed;
+		if (detailed.length > COMPLETION_MESSAGE_LIMIT) {
+			const lines: string[] = [];
+			for (const outcome of pending) {
+				const usage = formatUsage(outcome.usage);
+				const head = [
+					outcome.runId,
+					outcome.status,
+					`${outcome.turns} turns`,
+					formatDuration(outcome.durationMs),
+					usage,
+				].filter(Boolean).join(" · ");
+				lines.push(`- ${head}`);
+				lines.push(`  goal: ${shortGoal(outcome.goal, 100)}`);
+				if (outcome.summary) lines.push(`  result: ${shortGoal(outcome.summary, 400)}`);
+				if (outcome.evidence) lines.push(`  evidence: ${shortGoal(outcome.evidence, 400)}`);
+			}
+			content = [
+				"# Delegation settled",
+				"",
+				...lines,
+				"",
+				`Call delegate_await({ runIds: [${runIds.map((runId) => JSON.stringify(runId)).join(", ")}] }) for the full outcome, or read the run record under ${delegateRoot()}.`,
+			].join("\n");
+		}
 		const summary = pending.map((outcome) => `${outcome.runId}:${outcome.status}`).join(", ");
 		try {
-			this.host.deliver({ content, summary, runIds: pending.map((outcome) => outcome.runId) });
+			this.host.deliver({ content, summary, runIds });
 		} catch {
 			// The session may be shutting down; the record stays on disk.
 		}

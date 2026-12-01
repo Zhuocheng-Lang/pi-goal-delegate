@@ -6,8 +6,8 @@
  * exit with a status code, never a terminating signal.
  *
  * The owner watch is the other half of the contract. fd 3 is the only handle Pi
- * keeps on a run: EOF means the owning Pi died and the tree must go, the line
- * "release" means ownership moved and the tree must live.
+ * keeps on a run: EOF means the owning Pi died and the tree must go. Arbitrary
+ * bytes are not a release protocol; reload keeps supervisor ownership unchanged.
  *
  * Run: node --test tests/
  */
@@ -162,6 +162,55 @@ test("supervisor: the log cap stops writing but keeps draining", async (t) => {
 	assert.deepEqual([...state.capped].sort(), ["stderr", "stdout"], "both capped streams are named in the one record");
 	assert.equal(state.capBytes, 1024);
 	assert.equal(typeof state.capReachedAt, "number");
+});
+
+test("supervisor: compact control events survive the raw stdout cap", async (t) => {
+	const script = `
+		console.log('x'.repeat(20000));
+		for (let index = 0; index < 2; index += 1) {
+			console.log(JSON.stringify({ type: 'turn_start' }));
+			console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'working' }], usage: { input: 5, output: 2, totalTokens: 7, cost: { total: 0.25 } } } }));
+		}
+	`;
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", script] }, { capBytes: 64 });
+	await run.exited;
+	assert.equal(readFileSync(join(run.dir, "child.jsonl")).length, 64, "the payload log is capped");
+	const control = readFileSync(join(run.dir, "control.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+	assert.equal(control.filter((event) => event.type === "turn_start").length, 2, "turn accounting continues after the raw cap");
+	const usage = control.filter((event) => event.type === "message_end").map((event) => event.message.usage);
+	assert.equal(usage.length, 2);
+	assert.equal(usage[0].cost.total, 0.25);
+	assert.ok(readFileSync(join(run.dir, "control.jsonl"), "utf8").length < 5000, "large payloads are not copied into the control stream");
+});
+
+test("supervisor: control events survive a split character, string content, and a missing final newline", async (t) => {
+	// One pipe chunk can divide a multi-byte character in half. Decoding each
+	// chunk on its own turns both halves into U+FFFD, which corrupts lastText and
+	// the call signature the repetition breaker compares. The last record is
+	// written without a newline, which is the record an unflushed buffer loses.
+	const script = [
+		"const line = (record) => Buffer.from(JSON.stringify(record) + '\\n', 'utf8');",
+		"const message = line({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '中文 ok' }], usage: { input: 3, output: 2, totalTokens: 5, cost: { total: 0.125 } } } });",
+		"const at = message.indexOf(Buffer.from('中', 'utf8'));",
+		"process.stdout.write(message.subarray(0, at + 1));",
+		"setTimeout(() => {",
+		"  process.stdout.write(message.subarray(at + 1));",
+		"  process.stdout.write(line({ type: 'message_end', message: { role: 'assistant', content: 'plain string answer' } }));",
+		"  process.stdout.write(Buffer.from(JSON.stringify({ type: 'turn_start' }), 'utf8'));",
+		"}, 50);",
+	].join("\n");
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", script] });
+	const { code } = await run.exited;
+	assert.equal(code, 0);
+	const control = readFileSync(join(run.dir, "control.jsonl"), "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((entry) => JSON.parse(entry));
+	const messages = control.filter((event) => event.type === "message_end").map((event) => event.message);
+	assert.equal(messages[0].content[0].text, "中文 ok", "a character split across chunks is decoded, not replaced");
+	assert.equal(messages[0].usage.cost.total, 0.125, "the accounting that rides with it survives too");
+	assert.deepEqual(messages[1].content, [{ type: "text", text: "plain string answer" }], "a string message is not dropped");
+	assert.equal(control.at(-1)?.type, "turn_start", "the last record, written without a newline, is flushed");
 });
 
 test("supervisor: losing the owner takes the whole tree down", { skip: process.platform !== "linux" }, async (t) => {

@@ -302,6 +302,17 @@ test("registry: two settles coalesce into one message", async (t) => {
 	assert.ok(deliveries[0].content.includes(b.runId));
 });
 
+test("registry: one ordinary completion is delivered in full without an await hint", async (t) => {
+	delegateEnv(t, { name: "full-completion" });
+	const { registry, deliveries } = fakeRegistry(t);
+	const handle = await registry.start({ goal: "complete inline", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	await handle.done;
+	await waitFor(() => deliveries.length === 1, { label: "the completion message" });
+	assert.match(deliveries[0].content, /fake-pi wrote a result with evidence/);
+	assert.match(deliveries[0].content, /Verified|Not verified/);
+	assert.doesNotMatch(deliveries[0].content, /Call delegate_await/, "a complete small verdict needs no follow-up read");
+});
+
 test("registry: the status line counts runs instead of showing one of them", async (t) => {
 	delegateEnv(t, { name: "status", fake: "nap" });
 	const { registry } = fakeRegistry(t);

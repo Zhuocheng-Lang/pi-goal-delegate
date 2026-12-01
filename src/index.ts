@@ -30,7 +30,8 @@
  *   retention.ts  reclaim run records by age, count and bytes
  *
  * Artifacts per run: <agentDir>/delegate/<runId>/{spec,meta,state,result,outcome}.json
- *                   plus child.jsonl, child.log, inbox.jsonl, owner.lock.
+ *                   plus child.jsonl, control.jsonl, child.log, inbox.jsonl, owner.lock,
+ *                   and changes.patch for a worktree run with changes.
  */
 
 import { resolve } from "node:path";
@@ -39,12 +40,15 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerDelegateCommand } from "./command.ts";
 import {
 	DEFAULT_MAX_COST_USD,
+	DEFAULT_MAX_DEPTH,
 	DEFAULT_MAX_TURNS,
 	DEFAULT_TIMEOUT_MINUTES,
 	isFailure,
+	MAX_MAX_DEPTH,
 	MAX_MAX_TURNS,
 	MAX_TIMEOUT_MINUTES,
 	SPEC_ENV,
+	type RunSpec,
 } from "./contract.ts";
 import {
 	acquireRegistry,
@@ -56,6 +60,8 @@ import {
 } from "./registry.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle, type RunOutcome } from "./run.ts";
+import { auditResultSchema } from "./result-schema.ts";
+import { readJson } from "./spawn.ts";
 import { gitAvailable } from "./worktree.ts";
 
 const STATUS_KEY = "delegate";
@@ -84,6 +90,20 @@ const worktreeSchema = Type.Object({
 	path: Type.String(),
 	branch: Type.String(),
 	repo: Type.String(),
+	base: Type.Optional(Type.String()),
+});
+
+const integrationSchema = Type.Object({
+	base: Type.Optional(Type.String()),
+	head: Type.String(),
+	clean: Type.Boolean(),
+	status: Type.String(),
+	diffStat: Type.String(),
+	patchPath: Type.Optional(Type.String()),
+	applyCommand: Type.Optional(Type.String()),
+	checkCommand: Type.Optional(Type.String()),
+	applyCheck: Type.Optional(Type.Object({ ok: Type.Boolean(), output: Type.String() })),
+	error: Type.Optional(Type.String()),
 });
 
 const outcomeSchema = Type.Object({
@@ -98,6 +118,9 @@ const outcomeSchema = Type.Object({
 	summary: Type.String(),
 	evidence: Type.Optional(Type.String()),
 	needs: Type.Optional(Type.String()),
+	result: Type.Optional(Type.Any()),
+	childVerification: Type.Optional(verificationSchema),
+	resumedFrom: Type.Optional(Type.String()),
 	verified: Type.Union([Type.Boolean(), Type.Literal("not-run")]),
 	verification: Type.Optional(verificationSchema),
 	sessionFile: Type.Optional(Type.String()),
@@ -113,6 +136,7 @@ const outcomeSchema = Type.Object({
 	logCapReached: Type.Optional(Type.Boolean()),
 	settledInline: Type.Optional(Type.Boolean()),
 	worktree: Type.Optional(worktreeSchema),
+	integration: Type.Optional(integrationSchema),
 	error: Type.Optional(Type.String()),
 });
 
@@ -167,10 +191,12 @@ export function containmentLine(verdict: string | undefined, leaked: number[] | 
 }
 
 export default function delegateExtension(pi: ExtensionAPI) {
-	// The child process loads this file through extension discovery. In child
-	// mode the worker owns the session, so the parent tools stay unregistered:
-	// delegation depth is one.
-	if (process.env[SPEC_ENV]) return;
+	// A child may decompose only when its contract explicitly leaves depth. An
+	// unreadable spec fails closed, and old records retain the original depth 0.
+	const parentSpecPath = process.env[SPEC_ENV];
+	const parentSpecRecord = parentSpecPath ? readJson<RunSpec>(parentSpecPath) : undefined;
+	const parentSpec = parentSpecRecord?.kind === "ok" ? parentSpecRecord.value : undefined;
+	if (parentSpecPath && (!parentSpec || (parentSpec.depth ?? 0) >= (parentSpec.maxDepth ?? DEFAULT_MAX_DEPTH))) return;
 
 	// The registry belongs to the session directory. A child's cwd is a property
 	// of one run, not of the registry: binding it here would let a
@@ -181,6 +207,10 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		thinking: pi.getThinkingLevel(),
 		parentModel: modelLabel(ctx),
 		activeTools: pi.getActiveTools(),
+		depth: parentSpec?.depth,
+		maxDepth: parentSpec?.maxDepth,
+		deadline: parentSpec?.deadline,
+		maxCostUsd: parentSpec?.maxCostUsd,
 		deliver: (message) => {
 			pi.sendMessage(
 				{
@@ -224,7 +254,9 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			"When a goal is self-contained and needs multi-turn work in a clean context, call delegate_start. Keep one-shot questions inline.",
 			"After delegate_start returns a live handle, end the turn and let the delegate-completion message resume the conversation.",
 			"Pass a falsifiable doneWhen and limit context to facts the child cannot discover from the repository.",
-			"Pass verify with the exact command that proves the goal when a check exists: the parent runs it, and a failed check downgrades the run to unverified.",
+			"Pass verify with the exact command that proves the goal: it gates child completion, and the parent independently re-runs it with the same dropped-environment policy.",
+			"Pass resultSchema when a codemode orchestrator needs delegate_complete to return a validated structured result.",
+			"Nested delegation is off by default. Set maxDepth (0-3) explicitly; children cannot raise depth, cost, or deadline limits.",
 			"When the child needs a cheaper model or a different provider, pass model explicitly.",
 			"At most PI_DELEGATE_MAX_LIVE delegations run at once (default 4). A start over the limit is refused with the live runs listed.",
 		],
@@ -244,7 +276,12 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			verify: Type.Optional(
 				Type.String({
 					description:
-						"A shell command that proves the goal, run by the parent in the child's directory after the child reports complete. Exit 0 is the proof; anything else reports the run as unverified.",
+						"A shell command that gates delegate_complete in the child and is independently re-run by the parent. Failure returns to the child for repair; a final parent failure is unverified.",
+				}),
+			),
+			resultSchema: Type.Optional(
+				Type.Record(Type.String(), Type.Any(), {
+					description: "JSON Schema that the structured `result` argument to delegate_complete must satisfy.",
 				}),
 			),
 			maxTurns: Type.Optional(
@@ -264,7 +301,15 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			maxCostUsd: Type.Optional(
 				Type.Number({
 					minimum: 0,
-					description: "Cumulative spend cap in US dollars, from provider usage cost. 0 disables it. Defaults to PI_DELEGATE_MAX_COST_USD.",
+					description:
+						"Cumulative spend cap in US dollars for this run, from provider usage cost. It bounds this run, not the whole delegation tree: a child may not exceed its own parent's cap. 0 disables it. Defaults to PI_DELEGATE_MAX_COST_USD.",
+				}),
+			),
+			maxDepth: Type.Optional(
+				Type.Integer({
+					minimum: 0,
+					maximum: MAX_MAX_DEPTH,
+					description: "Maximum absolute delegation depth for this run tree. Default 0 disables nested delegation; maximum 3.",
 				}),
 			),
 			model: Type.Optional(
@@ -317,6 +362,23 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (params.worktree && !gitAvailable()) {
 				throw new Error("worktree: true needs git on PATH, and git did not run.");
 			}
+			if (params.resultSchema) {
+				const problem = auditResultSchema(params.resultSchema);
+				if (problem) throw new Error(problem);
+			}
+			const inheritedMaxDepth = parentSpec?.maxDepth ?? DEFAULT_MAX_DEPTH;
+			const requestedMaxDepth = params.maxDepth ?? inheritedMaxDepth;
+			if (!Number.isInteger(requestedMaxDepth) || requestedMaxDepth < 0 || requestedMaxDepth > MAX_MAX_DEPTH) {
+				throw new Error(`maxDepth must be an integer from 0 to ${MAX_MAX_DEPTH}.`);
+			}
+			if (parentSpec && requestedMaxDepth > inheritedMaxDepth) {
+				throw new Error(`maxDepth must be at most ${inheritedMaxDepth} in this delegation.`);
+			}
+			const inheritedCost = parentSpec?.maxCostUsd ?? 0;
+			const spendCap = params.maxCostUsd ?? (parentSpec ? inheritedCost : maxCostUsd());
+			if (inheritedCost > 0 && (spendCap <= 0 || spendCap > inheritedCost)) {
+				throw new Error(`maxCostUsd must be greater than 0 and at most ${inheritedCost} in this delegation.`);
+			}
 			const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 			const registry = registryFor(ctx);
 			const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
@@ -328,7 +390,9 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				verify: params.verify ? { command: params.verify } : undefined,
 				maxTurns,
 				timeoutMinutes,
-				maxCostUsd: params.maxCostUsd ?? maxCostUsd(),
+				maxCostUsd: spendCap,
+				resultSchema: params.resultSchema,
+				maxDepth: requestedMaxDepth,
 				model: params.model,
 				tools: params.tools,
 				cwd,
@@ -580,7 +644,8 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		defaults: {
 			maxTurns: DEFAULT_MAX_TURNS,
 			timeoutMinutes: DEFAULT_TIMEOUT_MINUTES,
-			maxCostUsd: DEFAULT_MAX_COST_USD,
+			maxCostUsd: parentSpec?.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+			maxDepth: parentSpec?.maxDepth ?? DEFAULT_MAX_DEPTH,
 		},
 	});
 
@@ -588,6 +653,12 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		const registry = registryFor(ctx);
 		refreshStatus(ctx, registry);
 		if (event.reason === "reload") return;
+		// A delegated child shares the record root with its parent, and its own
+		// session is a short-lived one. Adopting here claimed a workspace run the
+		// real session was supposed to report, and consumed its verdict inside a
+		// child that exits minutes later; pruning deleted records no child owns.
+		// Both belong to the session that owns the machine, not to a child.
+		if (parentSpec) return;
 		const adopted = await registry.adoptExisting();
 		if (adopted.length > 0) {
 			try {

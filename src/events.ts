@@ -11,7 +11,19 @@
  */
 
 import { open } from "node:fs/promises";
-import { addUsage, type RunProgress } from "./contract.ts";
+import {
+	addUsage,
+	canonicalCallSignature,
+	noteIdleTurn,
+	noteToolCall,
+	noteToolResult,
+	type BreakerVerdict,
+	type RunProgress,
+} from "./contract.ts";
+
+function noteBreaker(progress: RunProgress, verdict: BreakerVerdict): void {
+	if (verdict.kind === "stop") progress.noProgressReason = verdict.reason;
+}
 
 const MAX_TEXT = 4000;
 const MAX_LINE = 4 * 1024 * 1024;
@@ -60,14 +72,22 @@ export function foldEvent(progress: RunProgress, record: unknown): void {
 		}
 		case "turn_start": {
 			progress.turns += 1;
+			progress.toolCallsThisTurn = 0;
 			return;
 		}
 		case "tool_execution_start": {
 			progress.toolCalls += 1;
+			progress.toolCallsThisTurn += 1;
+			const toolName = typeof event.toolName === "string" ? event.toolName : "";
+			const signature = typeof event.signature === "string"
+				? event.signature
+				: canonicalCallSignature(toolName, event.args);
+			noteBreaker(progress, noteToolCall(progress.breaker, signature, toolName));
 			return;
 		}
 		case "tool_execution_end": {
 			if (event.isError === true) progress.toolErrors += 1;
+			noteBreaker(progress, noteToolResult(progress.breaker, event.isError === true));
 			return;
 		}
 		case "message_end": {
@@ -101,6 +121,7 @@ export function foldEvent(progress: RunProgress, record: unknown): void {
 		}
 		case "agent_settled": {
 			progress.settledOnce = true;
+			noteBreaker(progress, noteIdleTurn(progress.breaker, progress.lastText, progress.toolCallsThisTurn));
 			return;
 		}
 		default:

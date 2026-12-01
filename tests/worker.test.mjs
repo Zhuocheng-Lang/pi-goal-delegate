@@ -46,6 +46,7 @@ function runWorker(scenario, overrides = {}, options = {}) {
 		timeoutMinutes: 5,
 		deadline: Date.now() + 300_000,
 		resultPath: join(dir, "result.json"),
+		inboxPath: join(dir, "inbox.jsonl"),
 		modelSource: "default",
 		thinking: "off",
 		cwd: dir,
@@ -55,11 +56,15 @@ function runWorker(scenario, overrides = {}, options = {}) {
 		...overrides,
 	};
 	if (options.writeSpec !== false) writeFileSync(specPath, JSON.stringify(spec, null, 2));
+	if (options.steering) {
+		writeFileSync(spec.inboxPath, options.steering.map((text) => JSON.stringify({ text, at: Date.now() })).join("\n") + "\n");
+	}
 	writeFileSync(scenarioPath, JSON.stringify(scenario));
 
 	const run = spawnSync(process.execPath, [WORKER_HOST], {
 		encoding: "utf8",
 		timeout: 20_000,
+		cwd: dir,
 		env: {
 			...process.env,
 			PI_DELEGATE_SPEC: specPath,
@@ -209,6 +214,18 @@ test("worker: two identical answers with no tool calls end the run", () => {
 	assert.match(result.summary, /two consecutive turns produced the same answer/);
 	assert.equal(result.turns, 2);
 	assert.equal(summary.sent, 1, "the first idle turn asks for one more turn, the second ends the run");
+});
+
+test("worker: an answer delivered as a plain string still arms the idle breaker", () => {
+	// The text of a message arrives as one string or as content blocks. Reading
+	// only the block form left lastAssistantText empty, so the child never armed
+	// the rule that ends a run which answers twice without acting.
+	const idle = { event: "agent_end", payload: { messages: [{ role: "assistant", content: "Nothing left to do." }] } };
+	const { result } = runWorker({
+		steps: [{ event: "turn_start" }, idle, settle, { event: "turn_start" }, idle, settle],
+	});
+	assert.equal(result.status, "no_progress");
+	assert.match(result.summary, /two consecutive turns produced the same answer/);
 });
 
 test("worker: a changed answer disarms the no-progress rule", () => {
@@ -370,4 +387,128 @@ test("worker: delegate_blocked records what the parent must provide", () => {
 	// print "Evidence: A token." for a run that had proved nothing.
 	assert.equal(result.evidence, undefined, "a blocked run claims nothing");
 	assert.equal(result.needs, "A token.", "what the parent must provide is its own field");
+});
+
+test("worker: a failed completion gate returns the check to the child for repair", () => {
+	const { summary, result } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "first claim" } },
+				{ event: "write_file", path: "ready", content: "yes\n" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "repaired claim", evidence: "ready exists" } },
+			],
+		},
+		{ verify: { command: "test -f ready" } },
+	);
+	const claims = summary.transcript.filter((entry) => entry.event === "call_tool:delegate_complete");
+	assert.equal(claims[0].returned[0].terminate, undefined, "a failed gate must not terminate the child");
+	assert.equal(claims[0].returned[0].isError, true);
+	assert.match(claims[0].returned[0].content[0].text, /verification failed/i);
+	assert.equal(claims[1].returned[0].terminate, true, "the repaired claim may finish");
+	assert.equal(result.status, "complete");
+	assert.equal(result.summary, "repaired claim");
+	assert.equal(result.childVerification.exitCode, 0);
+});
+
+test("worker: delegate_complete validates and preserves a structured result", () => {
+	const resultSchema = {
+		type: "object",
+		required: ["files"],
+		properties: { files: { type: "array", items: { type: "string" } } },
+		additionalProperties: false,
+	};
+	const { summary, result } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "wrong shape", result: { files: "one.ts" } } },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "typed result", result: { files: ["one.ts"] } } },
+			],
+		},
+		{ resultSchema },
+	);
+	const claims = summary.transcript.filter((entry) => entry.event === "call_tool:delegate_complete");
+	assert.equal(claims[0].returned[0].terminate, undefined);
+	assert.equal(claims[0].returned[0].isError, true);
+	assert.match(claims[0].returned[0].content[0].text, /result.*schema/i);
+	assert.equal(claims[1].returned[0].terminate, true);
+	assert.deepEqual(result.result, { files: ["one.ts"] });
+});
+
+test("worker: a schema failure names the field the child must change", () => {
+	const resultSchema = {
+		type: "object",
+		required: ["files"],
+		properties: { files: { type: "array", items: { type: "string" } } },
+		additionalProperties: false,
+	};
+	const { summary } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "wrong shape", result: { files: "one.ts" } } },
+			],
+		},
+		{ resultSchema },
+	);
+	const claim = summary.transcript.find((entry) => entry.event === "call_tool:delegate_complete");
+	// "Does not satisfy the schema" alone leaves the child guessing; the path and
+	// the reason turn the retry into a repair.
+	assert.match(claim.returned[0].content[0].text, /\/files: must be array/);
+});
+
+test("worker: a cancelled run does not start the completion gate", () => {
+	const { summary, result } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "a claim" }, signal: "aborted" },
+			],
+		},
+		{ verify: { command: "test -f never-created" } },
+	);
+	const claim = summary.transcript.find((entry) => entry.event === "call_tool:delegate_complete");
+	assert.equal(claim.returned[0].isError, true);
+	assert.equal(claim.returned[0].terminate, undefined, "a cancelled claim is not a completion");
+	assert.match(claim.returned[0].content[0].text, /cancelled/i);
+	assert.equal(result, undefined, "no verdict is recorded for a claim the run had already lost");
+});
+
+test("worker: an expired deadline does not run the completion gate", () => {
+	// `sleep 30` would hold the check for half a minute after the run had already
+	// spent its budget; the gate is bounded by the deadline it runs under.
+	const started = Date.now();
+	const { summary } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "a late claim" } },
+			],
+		},
+		{ verify: { command: "sleep 30" }, deadline: Date.now() - 1000 },
+	);
+	const claim = summary.transcript.find((entry) => entry.event === "call_tool:delegate_complete");
+	assert.equal(claim.returned[0].isError, true);
+	assert.match(claim.returned[0].content[0].text, /deadline has already passed/i);
+	assert.ok(Date.now() - started < 10_000, "the gate was not started at all");
+});
+
+test("worker: steering is queued as steer at turn_start, not deferred until settle", () => {
+	const { summary } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				answer("working"),
+				settle,
+			],
+		},
+		{},
+		{ steering: ["use the streaming parser"] },
+	);
+	assert.equal(summary.deliveries[0].options.deliverAs, "steer");
+	assert.match(summary.deliveries[0].message, /use the streaming parser/);
+	const continuation = summary.deliveries.at(-1);
+	assert.equal(continuation.options.deliverAs, "followUp");
+	assert.doesNotMatch(continuation.message, /use the streaming parser/, "the same steering is not delivered twice");
 });

@@ -8,7 +8,8 @@
  * Run: node --test tests/
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,7 +23,8 @@ import {
 	pruneRunRecords,
 	retentionPolicy,
 } from "../src/retention.ts";
-import { tempDir } from "./support.mjs";
+import { createWorktree, gitAvailable } from "../src/worktree.ts";
+import { delegateEnv, tempDir } from "./support.mjs";
 
 const DAY = 86_400_000;
 
@@ -175,6 +177,64 @@ test("retention: the byte cap never removes a live record", (t) => {
 	assert.deepEqual(result.removed, ["dl_byteold_01"], "only the removable record pays for the cap");
 	assert.equal(existsSync(live), true, "a live record is not a candidate, whatever it costs");
 	assert.deepEqual(result.live, ["dl_bytelive_01"]);
+});
+
+test("retention: a dirty worktree survives, and a clean one is removed through git", { skip: !gitAvailable() }, (t) => {
+	const root = tempDir(t, "delegate-retention-worktree");
+	delegateEnv(t, { home: root, name: "retention-worktree" });
+	const repo = tempDir(t, "delegate-retention-repo");
+	assert.equal(spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repo }).status, 0);
+	writeFileSync(join(repo, "tracked.txt"), "base\n");
+	spawnSync("git", ["add", "-A"], { cwd: repo });
+	assert.equal(spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "base"], { cwd: repo }).status, 0);
+	const runId = "dl_dirtytree_01";
+	const worktree = createWorktree(runId, repo);
+	const dir = makeRecord(root, runId, { ageMs: 30 * DAY });
+	writeFileSync(join(dir, "outcome.json"), JSON.stringify({ version: 1, runId, worktree }));
+	writeFileSync(join(worktree.path, "keep.txt"), "unmerged work\n");
+
+	const dirty = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 0 });
+	assert.deepEqual(dirty.removed, [], "retention must not destroy unmerged work");
+	assert.equal(readFileSync(join(worktree.path, "keep.txt"), "utf8"), "unmerged work\n");
+	assert.equal(existsSync(join(dir, "outcome.json")), true, "the pointer to dirty work is retained too");
+
+	assert.equal(spawnSync("git", ["clean", "-qfd"], { cwd: worktree.path }).status, 0);
+	const clean = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 0 });
+	assert.deepEqual(clean.removed, [runId]);
+	assert.equal(existsSync(worktree.path), false);
+	const registered = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: repo, encoding: "utf8" });
+	assert.doesNotMatch(registered.stdout, new RegExp(worktree.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "git metadata is removed with the checkout");
+});
+
+test("retention: a worktree run that never sealed still cleans up its checkout", { skip: !gitAvailable() }, (t) => {
+	const root = tempDir(t, "delegate-retention-unsealed-worktree");
+	delegateEnv(t, { home: root, name: "retention-unsealed-worktree" });
+	const repo = tempDir(t, "delegate-retention-unsealed-repo");
+	assert.equal(spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repo }).status, 0);
+	writeFileSync(join(repo, "tracked.txt"), "base\n");
+	spawnSync("git", ["add", "-A"], { cwd: repo });
+	assert.equal(
+		spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "base"], { cwd: repo }).status,
+		0,
+	);
+	const runId = "dl_unsealed_01";
+	const worktree = createWorktree(runId, repo);
+	const dir = makeRecord(root, runId, { ageMs: 30 * DAY });
+	// A run killed before it settled has no outcome.json. spec.json is the only
+	// record of the checkout, and deleting the record without the checkout
+	// orphans it in `git worktree list` with nothing left pointing at it.
+	writeFileSync(join(dir, "spec.json"), JSON.stringify({ version: 1, runId, worktree }));
+
+	const result = pruneRunRecords({ root, maxAgeDays: 1, keepRuns: 0 });
+	assert.deepEqual(result.removed, [runId]);
+	assert.equal(existsSync(worktree.path), false, "the checkout goes with its record");
+	assert.equal(existsSync(dir), false);
+	const registered = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: repo, encoding: "utf8" });
+	assert.doesNotMatch(
+		registered.stdout,
+		new RegExp(worktree.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+		"git metadata is removed with the checkout",
+	);
 });
 
 test("retention: a missing root is not an error", () => {

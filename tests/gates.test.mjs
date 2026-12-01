@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import delegateExtension from "../src/index.ts";
-import { emptyBreaker, noteIdleTurn, noteToolCall, noteToolResult, parentBudgetVerdict, childBudgetVerdict, formatCost } from "../src/contract.ts";
+import { buildGoalPrompt, emptyBreaker, noteIdleTurn, noteToolCall, noteToolResult, parentBudgetVerdict, childBudgetVerdict, formatCost } from "../src/contract.ts";
 import {
 	claimRun,
 	holderAlive,
@@ -29,7 +29,14 @@ import {
 } from "../src/registry.ts";
 import { inboxCount, sendToRun, startRun, verificationLine } from "../src/run.ts";
 import { readJson, runPaths, writeJsonOrThrow } from "../src/spawn.ts";
-import { createWorktree, gitAvailable, removeWorktree, repositoryRoot, worktreePath } from "../src/worktree.ts";
+import {
+	createWorktree,
+	exportWorktreeIntegration,
+	gitAvailable,
+	removeWorktree,
+	repositoryRoot,
+	worktreePath,
+} from "../src/worktree.ts";
 import { delegateEnv, projectDir, reapTagged, waitFor } from "./support.mjs";
 
 /** A registry that reports nothing and touches no UI. */
@@ -144,6 +151,56 @@ test("gates: a verified completion keeps its status, a failed one loses it", asy
 	// The child's own account survives: the parent contradicts the verdict, not
 	// the history of what the child said.
 	assert.equal(failing.outcome?.evidence, "fake-pi wrote a result with evidence");
+});
+
+test("gates: the parent's verify command uses the child's dropped-environment policy", async (t) => {
+	delegateEnv(t, { name: "gate-verify-env", fake: "complete" });
+	process.env.DELEGATE_TEST_SECRET = "must-not-leak";
+	process.env.PI_DELEGATE_ENV_DROP = "DELEGATE_TEST_SECRET";
+	const handle = await startRun(baseRequest(projectDir(t, "gate-verify-env"), {
+		verify: { command: "test -z \"$DELEGATE_TEST_SECRET\"" },
+		inlineSettleMs: 8000,
+	}));
+	assert.equal(handle.outcome?.status, "complete");
+	assert.equal(handle.outcome?.verified, true, "verification must not regain a secret withheld from the child");
+});
+
+test("gates: concurrent starts reserve admission slots synchronously", async (t) => {
+	delegateEnv(t, { name: "gate-admission-race", fake: "nap" });
+	process.env.PI_DELEGATE_MAX_LIVE = "1";
+	const cwd = projectDir(t, "gate-admission-race");
+	const { registry } = registryFor(cwd);
+	t.after(() => registry.cancelAll("abort"));
+	const firstStart = registry.start({ goal: "reserve the only slot", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	await assert.rejects(
+		() => registry.start({ goal: "must not pass during admission", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 }),
+		/Too many live delegations/,
+	);
+	const first = await firstStart;
+	reapTagged(t, first.runId);
+	assert.equal(registry.list().length, 1);
+	await registry.cancelRuns({ runIds: [first.runId], graceMs: 0 });
+});
+
+test("gates: an admitted run does not hold its admission slot twice", async (t) => {
+	delegateEnv(t, { name: "gate-admission-window", fake: "nap" });
+	process.env.PI_DELEGATE_MAX_LIVE = "2";
+	const cwd = projectDir(t, "gate-admission-window");
+	const { registry } = registryFor(cwd);
+	t.after(() => registry.cancelAll("abort"));
+
+	// The first run is admitted but still inside its inline window: it is in
+	// `handles` and counted by runningCount. Counting it as a reservation too
+	// would spend both slots on one run and refuse the start the limit allows.
+	const pending = registry.start({ goal: "hold the first slot", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 6000 });
+	const first = await waitFor(() => registry.list()[0], { label: "the first run to be admitted" });
+	reapTagged(t, first.runId);
+
+	const second = await registry.start({ goal: "use the other slot", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	reapTagged(t, second.runId);
+	assert.equal(registry.list().length, 2, "two live runs fit a limit of two");
+	await registry.cancelRuns({ runIds: [first.runId, second.runId], graceMs: 0 });
+	await pending;
 });
 
 test("gates: a run with no verify command says so instead of implying proof", async (t) => {
@@ -297,10 +354,47 @@ test("gates: the child folds a parent's steer message into its next turn", async
 	});
 	assert.equal(run.status, 0, run.stderr);
 	const summary = JSON.parse(run.stdout.trim().split("\n").filter(Boolean).at(-1));
-	assert.equal(summary.sent, 1, "the worker queued exactly one continuation");
-	assert.match(summary.continuations[0], /prefer the streaming parser/, "the steer text is in the next turn");
-	assert.match(summary.continuations[0], /Message from the delegating agent/);
-	assert.match(summary.continuations[0], /Continue working toward the goal/, "and the goal loop still continues");
+	assert.equal(summary.sent, 2, "one steer delivery and one goal-loop continuation");
+	assert.equal(summary.deliveries[0].options.deliverAs, "steer");
+	assert.match(summary.deliveries[0].message, /prefer the streaming parser/);
+	assert.match(summary.deliveries[0].message, /Message from the delegating agent/);
+	assert.equal(summary.deliveries[1].options.deliverAs, "followUp");
+	assert.match(summary.deliveries[1].message, /Continue working toward the goal/);
+	assert.doesNotMatch(summary.deliveries[1].message, /prefer the streaming parser/);
+});
+
+test("gates: the parent's own breaker stops a repeated-call child", async (t) => {
+	delegateEnv(t, { name: "gate-parent-breaker", fake: "loop" });
+	const handle = await startRun(baseRequest(projectDir(t, "gate-parent-breaker"), { maxTurns: 50 }));
+	reapTagged(t, handle.runId);
+	t.after(() => handle.cancel("abort", 0));
+	await waitFor(() => handle.outcome, { label: "the parent breaker to seal the run", timeoutMs: 8000 });
+	assert.equal(handle.outcome?.status, "no_progress");
+	assert.match(handle.outcome?.summary ?? "", /repeated the same bash call 6 times/);
+});
+
+test("gates: a nested run is told the budget it actually has", () => {
+	// A nested run inherits its parent's deadline, which can cut its own
+	// timeoutMinutes short. Telling it the number the parent asked for spends the
+	// budget on a plan it cannot finish.
+	const prompt = buildGoalPrompt({
+		version: 1,
+		runId: "dl_prompt_0001",
+		goal: "a nested goal",
+		maxTurns: 10,
+		timeoutMinutes: 60,
+		deadline: Date.now() + 2 * 60_000,
+		resultPath: "/tmp/result.json",
+		inboxPath: "/tmp/inbox.jsonl",
+		modelSource: "default",
+		thinking: "off",
+		cwd: "/tmp",
+		scope: "session",
+		sessionId: "prompt-session",
+		maxCostUsd: 0,
+		createdAt: Date.now(),
+	});
+	assert.match(prompt, /at most 10 model turns and 2 minutes/);
 });
 
 test("gates: the parent's budget is a runaway net, never tighter than the child's", () => {
@@ -436,6 +530,60 @@ test("gates: delegate_start with a worktree runs the child in its own checkout",
 	assert.equal(spec.cwd, worktreePath(handle.runId));
 	assert.equal(spec.worktree.path, worktreePath(handle.runId));
 	t.after(() => spawnSync("git", ["worktree", "prune"], { cwd: repo }));
+});
+
+test("gates: a worktree outcome exports an applicable patch and resume reuses the checkout", { skip: !gitAvailable() }, async (t) => {
+	delegateEnv(t, { name: "gate-worktree-integration", fake: "worktree" });
+	const repo = projectDir(t, "gate-worktree-integration");
+	assert.equal(spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repo }).status, 0);
+	writeFileSync(join(repo, "readme.md"), "one\n");
+	spawnSync("git", ["add", "-A"], { cwd: repo });
+	assert.equal(spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "one"], { cwd: repo }).status, 0);
+
+	const first = await startRun(baseRequest(repo, { worktree: true, inlineSettleMs: 8000 }));
+	reapTagged(t, first.runId);
+	assert.equal(first.outcome?.status, "complete");
+	const integration = first.outcome?.integration;
+	assert.equal(integration?.clean, false, "the child's uncommitted artifact is reported");
+	assert.match(integration?.status ?? "", /artifact\.txt/);
+	assert.ok(integration?.patchPath && existsSync(integration.patchPath), "a durable patch is exported");
+	assert.equal(integration?.applyCheck?.ok, true, integration?.applyCheck?.output);
+	const applied = spawnSync("git", ["apply", integration.patchPath], { cwd: repo, encoding: "utf8" });
+	assert.equal(applied.status, 0, applied.stderr);
+	assert.equal(readFileSync(join(repo, "artifact.txt"), "utf8"), "from the child\n");
+
+	const second = await startRun(baseRequest(repo, { resumeFrom: first.runId, inlineSettleMs: 8000 }));
+	reapTagged(t, second.runId);
+	const resumedSpec = JSON.parse(readFileSync(runPaths(second.runId).spec, "utf8"));
+	assert.equal(resumedSpec.resumedFrom, first.runId);
+	assert.equal(resumedSpec.cwd, worktreePath(first.runId), "resume cannot silently move back to the shared tree");
+	assert.equal(resumedSpec.worktree.path, worktreePath(first.runId));
+	assert.equal(resumedSpec.resumeSession, "/tmp/fake-pi-session.jsonl");
+	t.after(() => spawnSync("git", ["worktree", "prune"], { cwd: repo }));
+});
+
+test("gates: a worktree report keeps the status git wrote, leading space and all", { skip: !gitAvailable() }, (t) => {
+	delegateEnv(t, { name: "gate-worktree-status" });
+	const repo = projectDir(t, "gate-worktree-status");
+	assert.equal(spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repo }).status, 0);
+	writeFileSync(join(repo, "tracked.txt"), "base\n");
+	spawnSync("git", ["add", "-A"], { cwd: repo });
+	assert.equal(
+		spawnSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "base"], { cwd: repo }).status,
+		0,
+	);
+	const runId = "dl_statuskeep_1";
+	const worktree = createWorktree(runId, repo);
+	t.after(() => spawnSync("git", ["worktree", "prune"], { cwd: repo }));
+	// An unstaged edit to a tracked file. Porcelain writes it as " M path": the
+	// leading space is the index column, and "M  path" is a *staged* change. A
+	// trim on the way out rewrote one into the other for whoever integrates.
+	writeFileSync(join(worktree.path, "tracked.txt"), "edited\n");
+
+	const integration = exportWorktreeIntegration(worktree, projectDir(t, "gate-worktree-status-run"));
+	assert.equal(integration.clean, false);
+	assert.equal(integration.status, " M tracked.txt", "the index/worktree columns survive the report");
+	assert.match(integration.diffStat, /tracked\.txt/);
 });
 
 test("gates: a worktree gives the child its own checkout and records it", { skip: !gitAvailable() }, (t) => {

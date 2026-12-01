@@ -13,7 +13,7 @@
  * `{ event, payload? }` or `{ event: "call_tool", name, params }`.
  * Output: one JSON summary line on stdout.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import worker from "../../src/worker.ts";
 
 const scenario = JSON.parse(readFileSync(process.env.PI_DELEGATE_WORKER_SCENARIO, "utf8"));
@@ -73,10 +73,18 @@ await dispatch("session_start", { type: "session_start", reason: "startup" });
 
 for (const step of scenario.steps ?? []) {
 	if (!step || typeof step.event !== "string") throw new Error("bad step: " + JSON.stringify(step));
+	if (step.event === "write_file") {
+		writeFileSync(step.path, step.content ?? "");
+		transcript.push({ event: "write_file", returned: [] });
+		continue;
+	}
 	if (step.event === "call_tool") {
 		const tool = tools.get(step.name);
 		if (!tool) throw new Error("tool not registered: " + step.name);
-		const result = await tool.execute("worker-call", step.params ?? {}, undefined, undefined, ctx);
+		// `signal: "aborted"` is what a cancelled or expired run hands a tool: the
+		// third argument Pi passes through from the turn it belongs to.
+		const signal = step.signal === "aborted" ? AbortSignal.abort() : undefined;
+		const result = await tool.execute("worker-call", step.params ?? {}, signal, undefined, ctx);
 		transcript.push({ event: "call_tool:" + step.name, returned: [result] });
 		continue;
 	}
@@ -89,6 +97,7 @@ process.stdout.write(
 		activeTools,
 		sent: sent.length,
 		continuations: sent.map((entry) => entry.message),
+		deliveries: sent,
 		aborted: aborted.length,
 		transcript,
 	}) + "\n",

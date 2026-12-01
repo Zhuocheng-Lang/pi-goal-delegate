@@ -24,6 +24,20 @@ export const DEFAULT_TIMEOUT_MINUTES = 60;
 export const MAX_TIMEOUT_MINUTES = 240;
 
 /**
+ * Delegation depth is the number of further child levels a run tree may create.
+ * Zero preserves the original one-level default. An explicit cap enables task
+ * decomposition without replacing budget control with unbounded recursion.
+ */
+export const DEFAULT_MAX_DEPTH = 0;
+export const MAX_MAX_DEPTH = 3;
+
+/** One completion message should normally contain the whole verdict. */
+export const COMPLETION_MESSAGE_LIMIT = 24_000;
+/** A structured result must remain a bounded, model- and codemode-readable value. */
+export const MAX_STRUCTURED_RESULT_CHARS = 64_000;
+export const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
+
+/**
  * How many delegations one session may keep live at once.
  *
  * A `Promise.all` over fifty goals used to start fifty children, each with its
@@ -131,6 +145,9 @@ export type ContainmentVerdict = "gone" | "leaked" | "unproven";
 /** What a verify command proved about a completion claim. */
 export type VerificationVerdict = true | false | "not-run";
 
+/** JSON data crosses the child/parent protocol; functions and class instances do not. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
 /** The recorded result of running a run's verify command in the parent. */
 export interface VerificationRecord {
 	command: string;
@@ -178,14 +195,24 @@ export interface RunSpec {
 	/** The child ran without ambient extensions, skills, MCP servers or context files. */
 	isolated?: boolean;
 	/**
-	 * A command the parent runs after the child reports `complete`. The claim is
-	 * not the proof: exit 0 is. A non-zero exit downgrades the status.
+	 * A command that gates the child's completion claim and is then independently
+	 * re-run by the parent. A failed child-side check returns to the child as a
+	 * tool result; it does not terminate the run. The parent uses the same
+	 * PI_DELEGATE_ENV_DROP policy as the child.
 	 */
 	verify?: { command: string };
+	/** Optional JSON Schema for the structured value passed to delegate_complete. */
+	resultSchema?: Record<string, unknown>;
+	/** Zero-based position in the delegation tree. */
+	depth?: number;
+	/** Maximum absolute depth for this run tree; zero disables nested delegation. */
+	maxDepth?: number;
 	/** Session to continue instead of starting from the goal alone. */
 	resumeSession?: string;
+	/** The previous run whose session and, when present, worktree this run continues. */
+	resumedFrom?: string;
 	/** The child's workspace, when it was created as a git worktree. */
-	worktree?: { path: string; branch: string; repo: string };
+	worktree?: { path: string; branch: string; repo: string; base?: string };
 	/** Cumulative spend cap in USD. 0 disables it. */
 	maxCostUsd: number;
 	/**
@@ -297,6 +324,10 @@ export interface RunProgress {
 	/** Tail of the last assistant text, bounded. */
 	lastText: string;
 	lastError?: string;
+	/** Parent-side copy of the shared circuit-breaker state. */
+	breaker: BreakerState;
+	toolCallsThisTurn: number;
+	noProgressReason?: string;
 	/** The child's session header was seen. */
 	started: boolean;
 	/** The child reached its idle boundary at least once. */
@@ -311,6 +342,8 @@ export function emptyProgress(): RunProgress {
 		toolErrors: 0,
 		usage: emptyUsage(),
 		lastText: "",
+		breaker: emptyBreaker(),
+		toolCallsThisTurn: 0,
 		started: false,
 		settledOnce: false,
 	};
@@ -397,6 +430,39 @@ export type BreakerVerdict =
 	| { kind: "warn"; reason: string }
 	| { kind: "stop"; status: RunStatus; reason: string };
 
+type Canonical = string | number | boolean | null | Canonical[] | { [key: string]: Canonical };
+
+/** Canonical tool-call identity shared by the child and the parent's event observer. */
+export function canonicalCallSignature(toolName: unknown, input: unknown): string {
+	const seen = new WeakSet<object>();
+	const walk = (value: unknown): Canonical => {
+		if (value === null || value === undefined) return null;
+		if (Array.isArray(value)) return value.map(walk);
+		switch (typeof value) {
+			case "string":
+			case "boolean":
+				return value;
+			case "number":
+				return Number.isFinite(value) ? value : String(value);
+			case "object": {
+				if (seen.has(value)) return "[circular]";
+				seen.add(value);
+				const source = value as Record<string, unknown>;
+				const sorted: Record<string, Canonical> = {};
+				for (const key of Object.keys(source).sort()) sorted[key] = walk(source[key]);
+				return sorted;
+			}
+			default:
+				return String(value);
+		}
+	};
+	try {
+		return `${String(toolName ?? "?")}:${JSON.stringify(walk(input ?? {}))}`;
+	} catch {
+		return `${String(toolName ?? "?")}:unserialisable`;
+	}
+}
+
 /** Fold one tool result. A success clears the error streak. */
 export function noteToolResult(state: BreakerState, failed: boolean): BreakerVerdict {
 	state.consecutiveErrors = failed ? state.consecutiveErrors + 1 : 0;
@@ -455,6 +521,13 @@ export function noteIdleTurn(state: BreakerState, text: string, toolCallsThisTur
 	};
 }
 
+/** Minutes a run really has: its own cap, or the parent's deadline if nearer. */
+function budgetMinutes(spec: RunSpec): number {
+	if (!Number.isFinite(spec.deadline)) return spec.timeoutMinutes;
+	const remaining = Math.ceil((spec.deadline - Date.now()) / 60_000);
+	return Math.max(1, Math.min(spec.timeoutMinutes, remaining));
+}
+
 export function buildGoalPrompt(spec: RunSpec): string {
 	const doneWhen = spec.doneWhen?.trim() || "You decide the concrete completion criteria, state them, then meet them.";
 	const context = spec.context?.trim() || "(none provided; discover what you need from the repository and the environment)";
@@ -470,19 +543,31 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		"",
 		"## How this session works",
 		"You are a delegated sub-agent working alone on this goal. The user is not present and cannot answer questions.",
-		"- Keep working until the goal is verifiably done, then call delegate_complete(summary, evidence).",
+		"- Keep working until the goal is verifiably done, then call delegate_complete with summary, evidence, and any requested structured result.",
 		"- Evidence means the commands you ran, the files you changed, and the checks that pass. Without evidence the delegation is only a claim.",
 		"- Call delegate_blocked(reason, needs) when you cannot proceed without a decision, credential, or fact you cannot obtain.",
 		"- If an automatic continuation arrives, do not restate progress: continue the work.",
 		"- Keep changes scoped to the goal. Do not start unrelated work.",
 		"- Do not ask questions. Either make a defensible decision and note it, or call delegate_blocked.",
-		`- Budget: at most ${spec.maxTurns} model turns and ${spec.timeoutMinutes} minutes.`,
-		...(spec.verify
+		// A nested run inherits its parent's deadline, so timeoutMinutes is what
+		// the parent asked for, not what this child actually has left. Telling a
+		// child it has an hour when it has two minutes spends the budget on a
+		// plan it cannot finish.
+		`- Budget: at most ${spec.maxTurns} model turns and ${budgetMinutes(spec)} minutes.`,
+			...(spec.verify
 			? [
-					`- The parent re-checks your work by running: \`${spec.verify.command}\` in this directory. Your evidence is a claim; that exit code is the proof.`,
+					`- Completion is gated by: \`${spec.verify.command}\` in this directory. delegate_complete runs it before ending. If it fails, fix the cause and retry; the parent independently re-runs it after your final claim.`,
 				]
 			: []),
-		"(A follow-up message from the parent may arrive between turns. Treat it as direction for the work, not as a new goal.)",
+			...(spec.resultSchema
+			? [
+					"- delegate_complete requires a structured `result` value satisfying this JSON Schema:",
+					"```json",
+					JSON.stringify(spec.resultSchema),
+					"```",
+				]
+			: []),
+			"(A steering message from the parent is delivered between turns. Treat it as direction for the work, not as a new goal.)",
 	].join("\n");
 }
 
@@ -493,12 +578,19 @@ export function buildGoalPrompt(spec: RunSpec): string {
  * only party that knows the goal changed, and a child that keeps working on last
  * turn's instructions wastes the budget it was given.
  */
+export function buildSteeringMessage(steering: readonly string[]): string {
+	return [
+		"# Message from the delegating agent",
+		...steering.map((entry) => `- ${entry}`),
+		"",
+		"Treat this as direction for the work you are already doing. It does not replace the goal.",
+	].join("\n");
+}
+
 export function buildContinuation(spec: RunSpec, turn: number, steering: readonly string[] = []): string {
 	const doneWhen = spec.doneWhen?.trim() || "the stated completion criteria are met";
 	return [
-		...(steering.length > 0
-			? ["# Message from the delegating agent", ...steering.map((entry) => `- ${entry}`), "", "Treat this as direction for the work you are already doing. It does not replace the goal.", ""]
-			: []),
+		...(steering.length > 0 ? [buildSteeringMessage(steering), ""] : []),
 		`Continue working toward the goal. Turn ${turn} of at most ${spec.maxTurns}.`,
 		"",
 		"# Goal",
@@ -507,6 +599,6 @@ export function buildContinuation(spec: RunSpec, turn: number, steering: readonl
 		"# Done when",
 		doneWhen,
 		"",
-		"Rules: keep working until the goal is verifiably done, then call delegate_complete(summary, evidence). If you are blocked, call delegate_blocked(reason, needs). Do not ask questions.",
+		"Rules: keep working until the goal is verifiably done, then call delegate_complete with summary, evidence, and any requested structured result. If you are blocked, call delegate_blocked(reason, needs). Do not ask questions.",
 	].join("\n");
 }

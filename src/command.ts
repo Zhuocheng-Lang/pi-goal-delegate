@@ -15,8 +15,9 @@
 
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
+import { MAX_MAX_DEPTH, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
 import { readTail } from "./events.ts";
+import { auditResultSchema } from "./result-schema.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle } from "./run.ts";
 
@@ -28,7 +29,7 @@ const LOG_TAIL_BYTES = 64 * 1024;
 export interface DelegateCommandOptions {
 	/** The registry of the session this command runs in. */
 	registryFor: (ctx: ExtensionCommandContext) => RunRegistry;
-	defaults: { maxTurns: number; timeoutMinutes: number; maxCostUsd?: number };
+	defaults: { maxTurns: number; timeoutMinutes: number; maxCostUsd?: number; maxDepth?: number };
 }
 
 const USAGE = [
@@ -41,8 +42,10 @@ const USAGE = [
 	"  --done <criteria>      explicit completion criteria",
 	"  --context <facts>      only what the child cannot discover itself",
 	"  --tools <list>         child tool allowlist, e.g. read,grep",
-	"  --verify <command>     command the parent runs to prove a complete verdict",
+	"  --verify <command>     gates delegate_complete, then the parent re-runs it",
 	"  --cost <usd>           cumulative spend cap, 0 disables it",
+	"  --depth <n>            maximum delegation-tree depth, 0-3 (default 0)",
+	"  --schema <json>        JSON Schema for the child's structured result",
 	"  --scope <session|workspace>  workspace survives Pi exiting",
 	"  --isolated             no ambient extensions, skills, MCP servers, or context files",
 	"  --worktree             give the child its own git worktree and branch",
@@ -59,6 +62,8 @@ const KNOWN_FLAGS = new Set([
 	"turns",
 	"minutes",
 	"cost",
+	"depth",
+	"schema",
 	"done",
 	"context",
 	"verify",
@@ -341,6 +346,8 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		let maxTurns: number;
 		let timeoutMinutes: number;
 		let maxCostUsd: number;
+		let maxDepth: number;
+		let resultSchema: Record<string, unknown> | undefined;
 		let scope: "session" | "workspace";
 		let isolated: boolean;
 		let worktree: boolean;
@@ -348,6 +355,28 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			maxCostUsd = parsed.flags.cost === undefined
 				? (options.defaults.maxCostUsd ?? 0)
 				: boundedNumber(parsed.flags.cost, 0, "cost", { min: 0, max: 10_000 });
+			maxDepth = boundedNumber(parsed.flags.depth, options.defaults.maxDepth ?? 0, "depth", {
+				min: 0,
+				max: MAX_MAX_DEPTH,
+				integer: true,
+			});
+			if (parsed.flags.schema === undefined) {
+				resultSchema = undefined;
+			} else {
+				let decoded: unknown;
+				try {
+					decoded = JSON.parse(parsed.flags.schema);
+				} catch (error) {
+					throw new Error(`--schema must be valid JSON: ${String(error)}`);
+				}
+				if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) {
+					throw new Error("--schema must be a JSON Schema object.");
+				}
+				const schema = decoded as Record<string, unknown>;
+				const problem = auditResultSchema(schema);
+				if (problem) throw new Error(problem.startsWith("resultSchema") ? problem.replace("resultSchema", "--schema") : problem);
+				resultSchema = schema;
+			}
 			worktree = booleanFlag(parsed.flags.worktree, false, "worktree");
 			maxTurns = boundedNumber(parsed.flags.turns, options.defaults.maxTurns, "turns", {
 				min: 1,
@@ -381,6 +410,8 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			maxTurns,
 			timeoutMinutes,
 			maxCostUsd,
+			maxDepth,
+			resultSchema,
 			model: parsed.flags.model,
 			tools: parsed.flags.tools,
 			cwd: runCwd,
@@ -396,7 +427,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			[
 				`delegate started · ${handle.runId}`,
 				`Goal: ${shortGoal(parsed.goal, 90)}`,
-				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, scope ${scope}${isolated ? ", isolated" : ""}${worktree ? ", own worktree" : ""}${maxCostUsd > 0 ? `, \$${maxCostUsd} cap` : ""}`,
+				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, depth ${maxDepth}, scope ${scope}${isolated ? ", isolated" : ""}${worktree ? ", own worktree" : ""}${maxCostUsd > 0 ? `, \$${maxCostUsd} cap` : ""}`,
 				"The result is posted into this session when the child settles.",
 			].join("\n"),
 		);

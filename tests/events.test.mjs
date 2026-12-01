@@ -89,6 +89,30 @@ test("events: a user message contributes no usage and no last text", () => {
 	assert.equal(progress.usage.input, 0);
 });
 
+test("events: the parent runs the shared repeated-call and failure breakers", () => {
+	const repeated = emptyProgress();
+	for (let index = 0; index < 6; index += 1) {
+		foldLine(repeated, JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: "false" } }));
+	}
+	assert.match(repeated.noProgressReason ?? "", /repeated the same bash call 6 times/);
+
+	const failures = emptyProgress();
+	for (let index = 0; index < 8; index += 1) {
+		foldLine(failures, JSON.stringify({ type: "tool_execution_end", toolName: "bash", isError: true }));
+	}
+	assert.match(failures.noProgressReason ?? "", /8 consecutive tool calls failed/);
+});
+
+test("events: the parent observes the same idle-answer breaker as the child", () => {
+	const progress = emptyProgress();
+	for (let index = 0; index < 2; index += 1) {
+		foldLine(progress, JSON.stringify({ type: "turn_start" }));
+		foldLine(progress, JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "same answer" }] } }));
+		foldLine(progress, JSON.stringify({ type: "agent_settled" }));
+	}
+	assert.match(progress.noProgressReason ?? "", /two consecutive turns produced the same answer/);
+});
+
 test("tail: a line split across two reads is folded once, whole", async (t) => {
 	const dir = tempDir(t, "delegate-tail-split");
 	const path = join(dir, "child.jsonl");

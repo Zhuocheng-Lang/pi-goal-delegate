@@ -16,16 +16,21 @@
 
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	addUsage,
 	budgetStatus,
 	budgetSummary,
 	buildContinuation,
+	buildSteeringMessage,
+	canonicalCallSignature,
 	childBudgetVerdict,
+	DEFAULT_VERIFY_TIMEOUT_MS,
 	emptyBreaker,
 	emptyUsage,
 	FOREIGN_GOAL_TOOLS,
+	MAX_STRUCTURED_RESULT_CHARS,
 	noteIdleTurn,
 	noteToolCall,
 	noteToolResult,
@@ -34,11 +39,20 @@ import {
 	SPEC_ENV,
 	type BreakerState,
 	type BudgetLimits,
+	type JsonValue,
 	type RunSpec,
 	type RunStatus,
 	type Usage,
+	type VerificationRecord,
 } from "./contract.ts";
+import { describeSchemaErrors } from "./result-schema.ts";
 import type { ChildResult } from "./run.ts";
+import { runVerification } from "./verify.ts";
+
+/** One tool-shaped refusal: the child sees why, and the run keeps going. */
+function toolError(text: string): { content: Array<{ type: "text"; text: string }>; details: Record<string, never>; isError: true } {
+	return { content: [{ type: "text", text }], details: {}, isError: true };
+}
 
 interface Terminal {
 	status: RunStatus;
@@ -46,6 +60,8 @@ interface Terminal {
 	evidence?: string;
 	/** What the parent must provide. Only a blocked verdict carries one. */
 	needs?: string;
+	result?: JsonValue;
+	childVerification?: VerificationRecord;
 }
 
 /** One steering message the parent wrote into this run's inbox. */
@@ -106,7 +122,16 @@ function readInbox(path: string | undefined, consumed: { count: number }): strin
 function assistantTextOf(messages: unknown[]): string {
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const message = messages[index] as { role?: string; content?: unknown };
-		if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+		if (message?.role !== "assistant") continue;
+		// The text arrives as one string or as content blocks. Reading only the
+		// block form left lastAssistantText empty for a host that sends a string,
+		// which silently disabled the idle-answer breaker on those runs.
+		if (typeof message.content === "string") {
+			const text = message.content.trim();
+			if (text) return text;
+			continue;
+		}
+		if (!Array.isArray(message.content)) continue;
 		const text = message.content
 			.filter((block): block is { type: "text"; text: string } => {
 				const candidate = block as { type?: string; text?: unknown };
@@ -129,49 +154,6 @@ function errorOf(messages: unknown[]): string | undefined {
 		return undefined;
 	}
 	return undefined;
-}
-
-/** A value this module is willing to compare: JSON, with cycles already cut. */
-type Canonical = string | number | boolean | null | Canonical[] | { [key: string]: Canonical };
-
-/**
- * Canonical form of a tool call's input.
- *
- * Two calls with the same content in a different key order are the same call.
- * A signature that depends on insertion order would let a loop retry the same
- * command forever by rewriting its arguments, and JSON.stringify throws on a
- * circular value that a tool managed to pass.
- */
-function callSignature(toolName: unknown, input: unknown): string {
-	const seen = new WeakSet<object>();
-	const walk = (value: unknown): Canonical => {
-		if (value === null || value === undefined) return null;
-		if (Array.isArray(value)) return value.map(walk);
-		switch (typeof value) {
-			case "string":
-			case "boolean":
-				return value;
-			case "number":
-				return Number.isFinite(value) ? value : String(value);
-			case "object": {
-				if (seen.has(value)) return "[circular]";
-				seen.add(value);
-				const source = value as Record<string, unknown>;
-				const sorted: Record<string, Canonical> = {};
-				for (const key of Object.keys(source).sort()) sorted[key] = walk(source[key]);
-				return sorted;
-			}
-			default:
-				// Functions, symbols, bigints: name them rather than dropping them,
-				// so two different calls never collapse into one signature.
-				return String(value);
-		}
-	};
-	try {
-		return `${String(toolName ?? "?")}:${JSON.stringify(walk(input ?? {}))}`;
-	} catch {
-		return `${String(toolName ?? "?")}:unserialisable`;
-	}
 }
 
 export default function delegateWorker(pi: ExtensionAPI) {
@@ -203,7 +185,6 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	/** Steering messages the parent wrote, and how many lines were already read. */
 	const inboxPath = spec.inboxPath;
 	const inboxSeen = { count: 0 };
-	let pendingSteering: string[] = [];
 
 	const limits = (): BudgetLimits => ({
 		maxTurns: spec.maxTurns,
@@ -223,6 +204,8 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			summary: (terminal?.summary ?? lastAssistantText).slice(-4000),
 			evidence: terminal?.evidence,
 			needs: terminal?.needs,
+			result: terminal?.result,
+			childVerification: terminal?.childVerification,
 			turns,
 			maxTurns: spec.maxTurns,
 			toolCalls,
@@ -243,12 +226,23 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		}
 	}
 
-	function finish(status: RunStatus, summary: string, extra?: { evidence?: string; needs?: string }): void {
+	function finish(
+		status: RunStatus,
+		summary: string,
+		extra?: { evidence?: string; needs?: string; result?: JsonValue; childVerification?: VerificationRecord },
+	): void {
 		if (terminal) {
 			writeResult();
 			return;
 		}
-		terminal = { status, summary, evidence: extra?.evidence, needs: extra?.needs };
+		terminal = {
+			status,
+			summary,
+			evidence: extra?.evidence,
+			needs: extra?.needs,
+			result: extra?.result,
+			childVerification: extra?.childVerification,
+		};
 		writeResult();
 	}
 
@@ -266,17 +260,83 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		name: "delegate_complete",
 		label: "Delegation Complete",
 		description:
-			"Declare the delegated goal complete. Call this only when the goal is verifiably done, and include concrete evidence: commands run, files changed, checks that pass.",
+			"Declare the delegated goal complete. Include concrete evidence and the requested structured result. Any configured verification command gates this call: on failure, repair the work and retry.",
 		parameters: Type.Object({
 			summary: Type.String({ description: "What was achieved, in 1-3 sentences." }),
 			evidence: Type.Optional(
 				Type.String({ description: "Concrete proof: commands and results, files changed, tests or checks that pass." }),
 			),
+			result: Type.Optional(Type.Any({ description: "Structured JSON result for the parent or a codemode orchestrator." })),
 		}),
-		async execute(_toolCallId, params) {
-			finish("complete", params.summary, { evidence: params.evidence });
+		async execute(_toolCallId, params, signal) {
+			let structured: JsonValue | undefined;
+			if (params.result !== undefined) {
+				try {
+					const serialized = JSON.stringify(params.result);
+					if (serialized === undefined) throw new Error("the result is not JSON");
+					if (serialized.length > MAX_STRUCTURED_RESULT_CHARS) {
+						return toolError(
+							`The structured result exceeds ${MAX_STRUCTURED_RESULT_CHARS} characters. Return a bounded result and put large artifacts in files.`,
+						);
+					}
+					structured = JSON.parse(serialized) as JsonValue;
+				} catch (error) {
+					return toolError(`The structured result is not valid JSON: ${String(error)}`);
+				}
+			}
+			if (spec.resultSchema) {
+				let valid = false;
+				try {
+					valid = structured !== undefined && Value.Check(spec.resultSchema as never, structured);
+				} catch (error) {
+					// A schema that cannot be evaluated rejects every value, so no
+					// repair of the value can pass it. Say which failure this is.
+					return toolError(
+						`The run's result schema could not be evaluated: ${String(error).slice(0, 300)}. No result can satisfy it; report this with delegate_blocked instead of retrying.`,
+					);
+				}
+				if (!valid) {
+					return toolError(
+						`The structured result does not satisfy the run's result schema. ${describeSchemaErrors(spec.resultSchema, structured)} Correct the \`result\` value and call delegate_complete again.`,
+					);
+				}
+			}
+			let childVerification: VerificationRecord | undefined;
+			if (spec.verify) {
+				// The gate is a command, so it can outlive the budget it is running
+				// under: an aborted or expired run must not spend two more minutes
+				// in a check whose answer can no longer be recorded.
+				if (signal?.aborted) {
+					return toolError("The delegation was cancelled before its completion gate ran; no verdict was recorded.");
+				}
+				const remaining = spec.deadline - Date.now();
+				if (Number.isFinite(remaining) && remaining <= 0) {
+					return toolError("The run's deadline has already passed, so its completion gate was not run.");
+				}
+				const configured = Number(process.env.PI_DELEGATE_VERIFY_TIMEOUT_MS ?? DEFAULT_VERIFY_TIMEOUT_MS);
+				const limitMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_VERIFY_TIMEOUT_MS;
+				const timeoutMs = Number.isFinite(remaining) ? Math.max(1000, Math.min(limitMs, remaining)) : limitMs;
+				childVerification = await runVerification({
+					command: spec.verify.command,
+					cwd: spec.cwd,
+					timeoutMs,
+					signal,
+				});
+				if (terminal) {
+					return toolError("The delegation ended while its completion gate ran; this claim was not recorded.");
+				}
+				if (childVerification.timedOut || childVerification.exitCode !== 0) {
+					const outcome = childVerification.timedOut
+						? `timed out after ${childVerification.durationMs}ms`
+						: `exited ${childVerification.exitCode === null ? "without a status" : childVerification.exitCode}`;
+					return toolError(
+						`Completion verification failed: \`${spec.verify.command}\` ${outcome}. Fix the cause and call delegate_complete again.\n${childVerification.output}`,
+					);
+				}
+			}
+			finish("complete", params.summary, { evidence: params.evidence, result: structured, childVerification });
 			return {
-				content: [{ type: "text" as const, text: "Goal recorded as complete. Stop working now; the parent receives your summary and evidence." }],
+				content: [{ type: "text" as const, text: "Goal recorded as complete after the child-side completion gate. Stop working now; the parent independently re-checks the claim." }],
 				details: {},
 				terminate: true,
 			};
@@ -331,16 +391,22 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// agent_settled never bounds the loop it exists to bound.
 	pi.on("turn_start", (_event, ctx) => {
 		ctxAbort = () => ctx.abort();
-		// Steering is read here, at the boundary between turns: a message that
-		// arrives mid-turn must not be lost, and it must not be injected into a
-		// request that is already in flight.
-		for (const message of readInbox(inboxPath, inboxSeen)) pendingSteering.push(message);
 		if (terminal) return;
 		const verdict = childBudgetVerdict(limits(), observed());
 		if (verdict !== "ok") {
 			finish(budgetStatus(verdict), lastAssistantText || budgetText(verdict as "limit" | "timeout" | "cost"));
 			stopRun();
 			return;
+		}
+		const steering = readInbox(inboxPath, inboxSeen);
+		if (steering.length > 0) {
+			try {
+				pi.sendUserMessage(buildSteeringMessage(steering), { deliverAs: "steer" });
+			} catch (error) {
+				finish("error", `Could not queue parent steering: ${String(error)}`);
+				stopRun();
+				return;
+			}
 		}
 		turns += 1;
 		// Only the per-turn counter resets here. The breaker state survives a turn
@@ -381,7 +447,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
 		const call = event as { toolName?: string; input?: unknown };
-		const signature = callSignature(call.toolName, call.input);
+		const signature = canonicalCallSignature(call.toolName, call.input);
 		toolCalls += 1;
 		toolCallsThisTurn += 1;
 		const verdict = noteToolCall(breaker, signature, call.toolName ?? "");
@@ -430,10 +496,8 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			return;
 		}
 		// One more run of the goal loop, not a new goal: the child keeps its context.
-		const steering = pendingSteering;
-		pendingSteering = [];
 		try {
-			pi.sendUserMessage(buildContinuation(spec, turns + 1, steering), { deliverAs: "followUp" });
+			pi.sendUserMessage(buildContinuation(spec, turns + 1), { deliverAs: "followUp" });
 		} catch (error) {
 			finish("error", `Could not queue the next goal turn: ${String(error)}`);
 		}

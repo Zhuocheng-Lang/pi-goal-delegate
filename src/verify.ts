@@ -21,6 +21,8 @@ export interface VerifyRequest {
 	cwd: string;
 	timeoutMs?: number;
 	signal?: AbortSignal;
+	/** Explicit environment, normally filtered with the same policy as the child. */
+	env?: NodeJS.ProcessEnv;
 }
 
 function tail(text: string): string {
@@ -63,7 +65,7 @@ export function runVerification(request: VerifyRequest): Promise<VerificationRec
 				cwd: request.cwd,
 				shell: true,
 				stdio: ["ignore", "pipe", "pipe"],
-				env: process.env,
+				env: request.env ?? process.env,
 				windowsHide: true,
 			});
 		} catch (error) {

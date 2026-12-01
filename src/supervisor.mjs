@@ -6,7 +6,8 @@
  * outlive a turn, survive /reload, and be read back by a later Pi process.
  *
  * Contract:
- * - stdout of the child is the JSON event stream -> child.jsonl
+ * - stdout of the child is the raw JSON event stream -> child.jsonl
+ * - compact accounting and breaker events survive the raw cap -> control.jsonl
  * - stderr of the child is diagnostics -> child.log
  * - the cap is a logging policy: past it we keep draining and discard the rest,
  *   because a reader that stops reading turns a full pipe into a hung child
@@ -23,8 +24,10 @@
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const RECORD_VERSION = 1;
 
@@ -114,7 +117,109 @@ try {
 
 const stdout = createWriteStream(join(dir, "child.jsonl"), { flags: "a", mode: 0o600 });
 const stderr = createWriteStream(join(dir, "child.log"), { flags: "a", mode: 0o600 });
-for (const stream of [stdout, stderr]) stream.on("error", () => undefined);
+const control = createWriteStream(join(dir, "control.jsonl"), { flags: "a", mode: 0o600 });
+for (const stream of [stdout, stderr, control]) stream.on("error", () => undefined);
+
+function canonical(value) {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(canonical);
+	const sorted = {};
+	for (const key of Object.keys(value).sort()) sorted[key] = canonical(value[key]);
+	return sorted;
+}
+
+function signature(toolName, args) {
+	const canonicalArgs = JSON.stringify(canonical(args ?? {}));
+	return `${String(toolName ?? "?")}:${createHash("sha256").update(canonicalArgs).digest("hex")}`;
+}
+
+/** Copy only accounting and breaker facts; never large tool results or thinking payloads. */
+function controlEvent(event) {
+	switch (event.type) {
+		case "session":
+			return { type: "session", id: event.id };
+		case "turn_start":
+		case "agent_settled":
+			return { type: event.type };
+		case "tool_execution_start":
+			return {
+				type: event.type,
+				toolCallId: event.toolCallId,
+				toolName: event.toolName,
+				signature: signature(event.toolName, event.args),
+			};
+		case "tool_execution_end":
+			return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError === true };
+		case "message_end": {
+			const message = event.message;
+			if (!message || message.role !== "assistant") return undefined;
+			// The text of a message can arrive as one string or as content blocks.
+			// Dropping the string form left lastText empty, which silently disabled
+			// the parent's idle-answer breaker for that child.
+			const content =
+				typeof message.content === "string"
+					? [{ type: "text", text: message.content.slice(-4000) }]
+					: Array.isArray(message.content)
+						? message.content
+								.filter((block) => block?.type === "text" && typeof block.text === "string")
+								.map((block) => ({ type: "text", text: block.text.slice(-4000) }))
+						: [];
+			return {
+				type: event.type,
+				message: {
+					role: "assistant",
+					content,
+					usage: message.usage,
+					errorMessage: typeof message.errorMessage === "string" ? message.errorMessage.slice(-2000) : undefined,
+					stopReason: message.stopReason,
+				},
+			};
+		}
+		case "compaction_end":
+			return {
+				type: event.type,
+				result: event.result ? { usage: event.result.usage } : undefined,
+				errorMessage: typeof event.errorMessage === "string" ? event.errorMessage.slice(-2000) : undefined,
+			};
+		case "auto_retry_end":
+			return { type: event.type, success: event.success, finalError: typeof event.finalError === "string" ? event.finalError.slice(-2000) : undefined };
+		case "extension_error":
+			return { type: event.type, error: typeof event.error === "string" ? event.error.slice(-2000) : undefined };
+		default:
+			return undefined;
+	}
+}
+
+// Decode with a stateful decoder: a pipe chunk can split a multi-byte UTF-8
+// character in half, and chunk.toString() would turn both halves into U+FFFD.
+// That corrupts lastText and the call signature used for repetition detection.
+const controlDecoder = new StringDecoder("utf8");
+let controlBuffer = "";
+
+function parseControlLine(line) {
+	if (!line.trim()) return;
+	try {
+		const compact = controlEvent(JSON.parse(line));
+		if (compact) control.write(JSON.stringify(compact) + "\n");
+	} catch {
+		// A torn or non-JSON raw line is payload, not a control failure.
+	}
+}
+
+function observeControl(chunk) {
+	controlBuffer += typeof chunk === "string" ? chunk : controlDecoder.write(chunk);
+	const lines = controlBuffer.split("\n");
+	controlBuffer = lines.pop() ?? "";
+	if (controlBuffer.length > 4 * 1024 * 1024) controlBuffer = "";
+	for (const line of lines) parseControlLine(line);
+}
+
+/** Emit whatever the child wrote without a final newline before the file closes. */
+function flushControl() {
+	const rest = controlBuffer + controlDecoder.end();
+	controlBuffer = "";
+	parseControlLine(rest);
+}
 
 const logged = { stdout: 0, stderr: 0 };
 
@@ -153,7 +258,10 @@ try {
 state.childPid = child.pid ?? null;
 sealState({});
 
-child.stdout.on("data", (chunk) => append("stdout", chunk));
+child.stdout.on("data", (chunk) => {
+	append("stdout", chunk);
+	observeControl(chunk);
+});
 child.stderr.on("data", (chunk) => append("stderr", chunk));
 
 let settled = false;
@@ -208,7 +316,8 @@ const outcome = await new Promise((resolve) => {
 settled = true;
 if (killTimer) clearTimeout(killTimer);
 if (owner) owner.destroy();
-await Promise.all([closeStream(stdout), closeStream(stderr)]);
+flushControl();
+await Promise.all([closeStream(stdout), closeStream(stderr), closeStream(control)]);
 sealState({
 	exit: {
 		exitCode: outcome.exitCode ?? null,

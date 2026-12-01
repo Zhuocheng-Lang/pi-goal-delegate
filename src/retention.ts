@@ -24,6 +24,7 @@ import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { identityAlive, type ProcessIdentity } from "./identity.ts";
 import { delegateRoot, isRunId, readJson, value } from "./spawn.ts";
+import { removeWorktree, type WorktreeRef } from "./worktree.ts";
 
 const KEEP_ENV = "PI_DELEGATE_MAX_RUNS";
 const AGE_ENV = "PI_DELEGATE_RETENTION_DAYS";
@@ -108,7 +109,7 @@ interface MetaShape {
 }
 
 interface OutcomeShape {
-	worktree?: { path?: string };
+	worktree?: WorktreeRef;
 }
 
 /** True when the directory is a run record this extension may consider. */
@@ -277,7 +278,10 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 			result.kept += 1;
 			continue;
 		}
-		releaseWorktree(root, candidate.dir);
+		if (!releaseWorktree(root, candidate.dir)) {
+			result.kept += 1;
+			continue;
+		}
 		try {
 			rmSync(candidate.dir, { recursive: true, force: true });
 			result.removed.push(candidate.runId);
@@ -296,18 +300,51 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
  * other leaves an orphan directory that `git worktree list` reports forever. A
  * path outside the record root is left alone: it is not ours to delete.
  */
-function releaseWorktree(root: string, dir: string): void {
-	const outcome = value(readJson<OutcomeShape>(join(dir, "outcome.json")));
-	const path = outcome?.worktree?.path;
-	if (!path) return;
+function releaseWorktree(root: string, dir: string): boolean {
+	const worktree = recordWorktree(dir);
+	const path = worktree?.path;
+	if (!path) return true;
 	const worktreeRoot = resolve(root, "worktrees");
 	const resolved = resolve(path);
-	if (!resolved.startsWith(worktreeRoot + "/") && resolved !== worktreeRoot) return;
+	if (!resolved.startsWith(worktreeRoot + "/") && resolved !== worktreeRoot) return true;
+	if (!existsSync(resolved)) return true;
+	if (worktreeReferencedElsewhere(root, resolved, dir)) return true;
+	if (!worktree.repo || !worktree.branch) return false;
+	// A dirty tree, a missing repository, or a git failure all preserve both the
+	// checkout and its record. The only removal path is git's own clean-tree check.
+	return removeWorktree(worktree);
+}
+
+/**
+ * The checkout a record points at, from whichever file still has it.
+ *
+ * A run killed before it settled never wrote outcome.json, so spec.json is the
+ * only record of the checkout this process created. Reading outcome.json alone
+ * deleted that record and orphaned the checkout in `git worktree list` forever,
+ * taking the only pointer to any unmerged work with it.
+ */
+function recordWorktree(dir: string): WorktreeRef | undefined {
+	const outcome = value(readJson<OutcomeShape>(join(dir, "outcome.json")));
+	if (outcome?.worktree) return outcome.worktree;
+	const spec = value(readJson<{ worktree?: WorktreeRef }>(join(dir, "spec.json")));
+	return spec?.worktree;
+}
+
+function worktreeReferencedElsewhere(root: string, path: string, excludedDir: string): boolean {
+	let names: string[];
 	try {
-		rmSync(resolved, { recursive: true, force: true });
+		names = readdirSync(root);
 	} catch {
-		// a checkout that cannot be removed is a directory, not a pruning failure
+		return true;
 	}
+	for (const name of names) {
+		if (!isRunId(name)) continue;
+		const dir = join(root, name);
+		if (dir === excludedDir) continue;
+		const worktree = recordWorktree(dir);
+		if (worktree?.path && resolve(worktree.path) === path) return true;
+	}
+	return false;
 }
 
 /** Total bytes a record directory holds, for a caller that wants to report it. */

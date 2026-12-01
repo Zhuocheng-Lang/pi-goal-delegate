@@ -187,6 +187,16 @@ test("/delegate passes the model, tools, done and context options through", asyn
 	assert.equal(spec.goal, "ship it", "quoted options do not leak into the goal");
 });
 
+test("/delegate passes a structured-result schema and depth budget", async (t) => {
+	delegateEnv(t, { name: "schema-depth" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "typed goal --depth 1 --schema '{\"type\":\"object\",\"required\":[\"files\"]}'");
+	assert.equal(spec.maxDepth, 1);
+	assert.equal(spec.depth, 0);
+	assert.deepEqual(spec.resultSchema, { type: "object", required: ["files"] });
+});
+
 test("/delegate keeps an unknown option in the goal instead of guessing", async (t) => {
 	delegateEnv(t, { name: "unknown-flag" });
 	const cwd = projectDir(t, "cwd");
@@ -345,7 +355,7 @@ test("/delegate usage documents every option the tool accepts", async (t) => {
 	const h = harness(makeRegistry(t, cwd), cwd);
 	await h.run("");
 	const usage = h.text();
-	for (const option of ["--model", "--turns", "--minutes", "--done", "--context", "--tools", "--scope", "--isolated", "--cwd"]) {
+	for (const option of ["--model", "--turns", "--minutes", "--done", "--context", "--tools", "--scope", "--isolated", "--cwd", "--depth", "--schema"]) {
 		assert.ok(usage.includes(option), "usage names " + option);
 	}
 	assert.match(usage, /1-500/, "the turn cap is stated");

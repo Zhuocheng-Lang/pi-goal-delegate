@@ -62,6 +62,10 @@ emit({ type: "agent_start" });
 // difference between an inherited variable and a withheld one.
 emit({ type: "env_probe", secret: process.env.DELEGATE_TEST_SECRET ?? null });
 
+if (mode === "worktree") {
+  writeFileSync("artifact.txt", "from the child\n");
+}
+
 if (mode === "crash") {
   process.stderr.write("fake-pi: provider exploded\n");
   process.exit(3);
@@ -73,7 +77,14 @@ if (mode === "noop") {
   process.exit(0);
 }
 
-if (mode === "nap" || mode === "stubborn") {
+if (mode === "loop") {
+  emit({ type: "turn_start" });
+  for (let index = 0; index < 6; index += 1) {
+    emit({ type: "tool_execution_start", toolCallId: "loop" + index, toolName: "bash", args: { command: "false" } });
+  }
+  process.on("SIGTERM", () => process.exit(143));
+  setInterval(() => {}, 1000);
+} else if (mode === "nap" || mode === "stubborn") {
   emit({ type: "turn_start" });
   emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep " + NAP_SECONDS } });
   // A grandchild that outlives its parent: the case the fence exists for.

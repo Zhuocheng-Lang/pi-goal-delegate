@@ -13,7 +13,8 @@
  *   result.json    the child, its verdict, and nothing else
  *   state.json     the supervisor: pid, process group, exit, log cap
  *   inbox.jsonl    the parent, appended; the child reads it
- *   child.jsonl    the supervisor, the child's stdout
+ *   child.jsonl    the supervisor, the child's capped raw stdout
+ *   control.jsonl  the supervisor, compact accounting and breaker events
  *   child.log      the supervisor, the child's stderr
  *
  * Before this split the supervisor wrote three files (pid.json, exit.json,
@@ -63,6 +64,8 @@ export interface RunPaths {
 	meta: string;
 	state: string;
 	events: string;
+	/** Compact accounting and breaker events, written even after the raw log cap. */
+	control: string;
 	log: string;
 	result: string;
 	outcome: string;
@@ -84,6 +87,7 @@ export function runPaths(runId: string): RunPaths {
 		meta: join(dir, "meta.json"),
 		state: join(dir, "state.json"),
 		events: join(dir, "child.jsonl"),
+		control: join(dir, "control.jsonl"),
 		log: join(dir, "child.log"),
 		result: join(dir, "result.json"),
 		outcome: join(dir, "outcome.json"),
