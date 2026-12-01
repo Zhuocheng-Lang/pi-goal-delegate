@@ -7,12 +7,42 @@
  * of /proc/<pid>/stat.
  *
  * On a platform without a readable procfs the module degrades instead of
- * refusing to run: identity falls back to a liveness probe, and containment
- * falls back to the owned process group plus the environment tag. supportsFence()
- * says which mode is in effect, and the run outcome records it.
+ * refusing to run: identity falls back to a liveness probe, containment falls
+ * back to the owned process group, and absence is reported as `unproven`
+ * rather than as proof. supportsFence() says which mode is in effect, and the
+ * run outcome records it.
+ *
+ * The distinction that matters: "no observation found a survivor" and "no
+ * observation was possible" are different statements. Collapsing the second into
+ * the first is how a cancel off Linux reported "Process tree verified gone"
+ * while the child was still running.
  */
 
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
+import type { ContainmentVerdict } from "./contract.ts";
+
+/** The answer a single liveness probe can give. */
+export type Probe = "alive" | "gone" | "unknown";
+
+/**
+ * How much of the process tree this platform lets us observe.
+ *
+ * full: procfs — identity, tag scan, descendant walk, group membership.
+ * partial: signal 0 — a pid and a process group can be probed, nothing else.
+ * none: neither, which is the only case where absence cannot be claimed.
+ */
+export type Observability = "full" | "partial" | "none";
+
+export function observabilityFor(platform: NodeJS.Platform = process.platform): Observability {
+	if (platform === "linux" && procfsAvailable()) return "full";
+	if (platform === "win32") return "none";
+	return "partial";
+}
+
+export function observability(): Observability {
+	return observabilityFor();
+}
 
 export interface ProcessIdentity {
 	bootId: string;
@@ -302,12 +332,74 @@ export async function fence(options: FenceOptions): Promise<FenceResult> {
 	return { ok: remaining.length === 0, remaining, rounds };
 }
 
-export interface VerifyResult {
-	gone: boolean;
-	remaining: number[];
+/**
+ * Probe one pid.
+ *
+ * /proc is authoritative when it exists. Otherwise signal 0 is a real
+ * observation: ESRCH (no such process) proves the pid is gone, and EPERM proves
+ * it exists and belongs to someone else. Anything else is unknown, and unknown
+ * is reported as unknown.
+ */
+export function probePid(pid: number): Probe {
+	if (!Number.isFinite(pid) || pid <= 0) return "unknown";
+	if (process.platform === "linux") {
+		const stat = readProcStat(pid);
+		if (!stat) return "gone";
+		return stat.state === "Z" || stat.state === "X" ? "gone" : "alive";
+	}
+	if (process.platform === "win32") return "unknown";
+	try {
+		process.kill(pid, 0);
+		return "alive";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ESRCH") return "gone";
+		if (code === "EPERM") return "alive";
+		return "unknown";
+	}
 }
 
-/** Prove absence rather than assume it: a signal is not a containment guarantee. */
+/** Probe a process group, which is the only tree view a non-procfs platform has. */
+export function probeGroup(pgid: number | undefined): Probe {
+	if (!pgid || pgid <= 1) return "unknown";
+	if (pgid === process.pid || pgid === pgidOf(process.pid)) return "unknown";
+	if (process.platform === "win32") return "unknown";
+	try {
+		process.kill(-pgid, 0);
+		return "alive";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ESRCH") return "gone";
+		if (code === "EPERM") return "alive";
+		return "unknown";
+	}
+}
+
+/**
+ * Turn the observations into a verdict.
+ *
+ * An empty survivor set proves absence only when an observation was possible.
+ * With no observation at all the answer is `unproven`, which the caller must
+ * report instead of "verified gone".
+ */
+export function containmentVerdict(alive: readonly number[], observed: Observability): ContainmentVerdict {
+	if (alive.length > 0) return "leaked";
+	return observed === "none" ? "unproven" : "gone";
+}
+
+export interface VerifyResult {
+	verdict: ContainmentVerdict;
+	remaining: number[];
+	observability: Observability;
+}
+
+/**
+ * Prove absence rather than assume it: a signal is not a containment guarantee.
+ *
+ * Every view that the platform supports is unioned. On Linux that is the tag
+ * scan, the descendant walk, and the owned group. Elsewhere it is the group and
+ * the supervisor pid, or nothing — and nothing is reported as `unproven`.
+ */
 export function verifyGone(
 	tag: string,
 	identities: readonly ProcessIdentity[],
@@ -329,6 +421,54 @@ export function verifyGone(
 	for (const identity of identities) {
 		if (identityAlive(identity)) alive.add(identity.pid);
 	}
+	// The group probe is the fallback that still works off Linux: an ESRCH here
+	// is a real observation, so it turns a guess into a result.
+	let observed = false;
+	for (const group of groups) {
+		const probe = probeGroup(group.pgid);
+		if (probe === "alive") alive.add(group.pgid);
+		if (probe !== "unknown") observed = true;
+	}
+	for (const identity of identities) {
+		const probe = probePid(identity.pid);
+		if (probe === "alive") alive.add(identity.pid);
+		if (probe !== "unknown") observed = true;
+	}
 	alive.delete(process.pid);
-	return { gone: alive.size === 0, remaining: [...alive] };
+	const base = observability();
+	// Without procfs, a successful probe of the group or the supervisor is the
+	// whole observation: no tag scan, no descendant walk.
+	const effective: Observability = base === "full" ? "full" : observed ? "partial" : "none";
+	return {
+		verdict: containmentVerdict([...alive], effective),
+		remaining: [...alive],
+		observability: effective,
+	};
+}
+
+/**
+ * Stop a whole tree, on the platforms that have one.
+ *
+ * POSIX gets a group signal; the process group is the only tree handle that
+ * exists without procfs, and spawn(detached: true) makes the supervisor its
+ * leader. Windows has no negative-pid signal, so taskkill /T walks the tree.
+ */
+export function killTree(pid: number | undefined, signal: NodeJS.Signals, graceful: boolean): boolean {
+	if (!pid || pid <= 1) return false;
+	if (process.platform === "win32") {
+		const args = graceful ? ["/PID", String(pid), "/T"] : ["/PID", String(pid), "/T", "/F"];
+		try {
+			const result = spawnSync("taskkill", args, { windowsHide: true, timeout: 15_000 });
+			return result.status === 0;
+		} catch {
+			return false;
+		}
+	}
+	if (signalGroup(pid, signal)) return true;
+	try {
+		process.kill(pid, signal);
+		return true;
+	} catch {
+		return false;
+	}
 }

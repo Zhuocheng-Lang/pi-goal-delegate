@@ -50,6 +50,12 @@ const OWNED_ENV = [
 	"PI_DELEGATE_SPEC",
 	"PI_DELEGATE_MAX_RUNS",
 	"PI_DELEGATE_RETENTION_DAYS",
+	"PI_DELEGATE_MAX_BYTES",
+	"PI_DELEGATE_MAX_LIVE",
+	"PI_DELEGATE_MAX_COST_USD",
+	"PI_DELEGATE_VERIFY_TIMEOUT_MS",
+	"PI_DELEGATE_KEEP_WORKTREES",
+	"PI_DELEGATE_WORKER_SCENARIO",
 	"PI_DELEGATE_ENV_DROP",
 	"DELEGATE_TEST_SECRET",
 	"PI_SUBAGENT_PARENT_SESSION",
@@ -211,6 +217,7 @@ export function writeWorkspaceRun(options) {
 		timeoutMinutes: 30,
 		deadline: Date.now() + 1_800_000,
 		resultPath: paths.result,
+		inboxPath: paths.inbox,
 		modelSource: "default",
 		thinking: "off",
 		cwd,
@@ -237,6 +244,17 @@ export function writeWorkspaceRun(options) {
 		...(surface ? { surfaced: true } : {}),
 	});
 	if (result) writeJsonAtomic(paths.result, { version: 1, runId, ...result });
-	if (exit) writeJsonAtomic(paths.exit, { exitCode: 0, signal: null, endedAt: Date.now(), ...exit });
+	if (exit) {
+		// The supervisor's record, in the shape it writes: one file for the pid,
+		// the group, the exit and the log cap.
+		writeJsonAtomic(paths.state, {
+			version: 1,
+			runId,
+			supervisor: identity ? { pid: identity.pid, start: identity.start } : undefined,
+			capped: [],
+			exit: { exitCode: 0, signal: null, endedAt: Date.now(), ...exit },
+			sealedAt: Date.now(),
+		});
+	}
 	return paths;
 }

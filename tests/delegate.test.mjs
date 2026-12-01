@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { addUsage, emptyProgress, emptyUsage, formatDuration, formatUsage } from "../src/contract.ts";
 import { foldText } from "../src/events.ts";
 import { claimHandoff, publishHandoff, RunRegistry } from "../src/registry.ts";
-import { startRun } from "../src/run.ts";
+import { startRun, stateExit } from "../src/run.ts";
 import { mergeTools, runPaths } from "../src/spawn.ts";
 import { delegateEnv, napPids, pidAlive, waitFor, writeWorkspaceRun } from "./support.mjs";
 
@@ -142,7 +142,8 @@ test("lifecycle: start returns before the goal finishes, then the verdict lands"
 	assert.equal(Number(outcome.usage.cost.toFixed(5)), 0.00375);
 	assert.equal(outcome.containment, "fence");
 	const paths = runPaths(outcome.runId);
-	assert.ok(existsSync(paths.exit), "the supervisor seals an exit record");
+	assert.ok(existsSync(paths.state), "the supervisor seals one state record");
+	assert.ok(stateExit(paths)?.exitCode === 0, "and that record carries the exit");
 	assert.ok(existsSync(paths.result), "the child seals a verdict");
 	assert.ok(existsSync(paths.outcome), "the parent seals an outcome");
 	const meta = JSON.parse(readFileSync(paths.meta, "utf8"));
@@ -208,7 +209,7 @@ test("cancel: the grace period is the caller's, not a constant", async (t) => {
 	const quickMs = Date.now() - startedQuick;
 	assert.equal(quickResult.outcomes[0].status, "aborted");
 	assert.deepEqual(quickResult.outcomes[0].leakedPids ?? [], [], "the fence still proves absence");
-	assert.equal(quickResult.verifiedGone, true);
+	assert.equal(quickResult.containment, "gone", "the fence proved absence and said so");
 
 	const startedSlow = Date.now();
 	const slowResult = await registry.cancelRuns({ runIds: [slow.runId], graceMs: 600 });

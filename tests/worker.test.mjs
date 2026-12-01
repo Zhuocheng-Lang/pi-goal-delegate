@@ -366,5 +366,8 @@ test("worker: delegate_blocked records what the parent must provide", () => {
 	});
 	assert.equal(result.status, "blocked");
 	assert.equal(result.summary, "No credentials.");
-	assert.equal(result.evidence, "A token.");
+	// A blocked run has no evidence. Storing the request there made the parent
+	// print "Evidence: A token." for a run that had proved nothing.
+	assert.equal(result.evidence, undefined, "a blocked run claims nothing");
+	assert.equal(result.needs, "A token.", "what the parent must provide is its own field");
 });

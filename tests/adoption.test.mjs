@@ -14,7 +14,7 @@ import { test } from "node:test";
 
 import { processIdentity } from "../src/identity.ts";
 import { RunRegistry } from "../src/registry.ts";
-import { readMetaFile } from "../src/run.ts";
+import { readMetaFile, stateExit } from "../src/run.ts";
 import { ensureRunDir, runPaths, spawnSupervisor, writeJsonAtomic } from "../src/spawn.ts";
 import { DEAD_IDENTITY, delegateEnv, FAKE_PI, napPids, pidAlive, projectDir, reapTagged, waitFor } from "./support.mjs";
 
@@ -36,15 +36,16 @@ function startDetachedRun(t, options) {
 		timeoutMinutes: 30,
 		deadline: Date.now() + 1_800_000,
 		resultPath: paths.result,
+		inboxPath: paths.inbox,
 		modelSource: "default",
 		thinking: "off",
 		cwd,
 		scope: "workspace",
 		sessionId: SESSION_ID,
 		createdAt: Date.now(),
+		child: { command: process.execPath, args: [FAKE_PI] },
 	};
 	writeJsonAtomic(paths.spec, spec);
-	writeJsonAtomic(paths.argv, { command: process.execPath, args: [FAKE_PI] });
 	const spawned = spawnSupervisor({ runId, paths, cwd, watch: false, sessionId: SESSION_ID });
 	const pid = spawned.child.pid;
 	assert.ok(pid, "the supervisor started");
@@ -75,6 +76,7 @@ function writeMeta(paths, spec, identity, owner) {
 		modelSource: "default",
 		containment: "fence",
 		identity,
+		pgid: process.platform === "win32" ? undefined : owner.pid,
 		owner: { pid: owner.pid, sessionId: SESSION_ID, identity: owner },
 	});
 }
@@ -143,7 +145,7 @@ test("adoption: a sealed exit without an outcome becomes a verdict", async (t) =
 	const cwd = projectDir(t, "project");
 	const run = startDetachedRun(t, { runId: "dl_adoptseal_01", cwd });
 	writeMeta(run.paths, run.spec, run.identity, DEAD_IDENTITY);
-	await waitFor(() => existsSync(run.paths.exit), { label: "the supervisor to seal its exit record" });
+	await waitFor(() => stateExit(run.paths), { label: "the supervisor to seal its exit record" });
 	assert.equal(existsSync(run.paths.outcome), false, "no parent was watching, so no outcome exists yet");
 
 	const { registry } = adopter(t, cwd);
@@ -154,6 +156,7 @@ test("adoption: a sealed exit without an outcome becomes a verdict", async (t) =
 	assert.equal(outcome.evidence, "fake-pi wrote a result with evidence");
 	assert.equal(outcome.exitCode, 0);
 	await waitFor(() => pidAlive(run.pid) === false, { label: "the supervisor to be gone" });
+	assert.equal(outcome.verified, "not-run", "no verify command was given, so nothing was verified");
 });
 
 test("adoption: a supervisor that vanished without sealing is lost, never complete", { skip: process.platform !== "linux" }, async (t) => {

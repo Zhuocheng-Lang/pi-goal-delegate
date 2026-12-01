@@ -11,14 +11,18 @@
  *    owner elsewhere means this process only reads.
  */
 
-import { readdirSync, realpathSync } from "node:fs";
+import { closeSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+	DEFAULT_MAX_COST_USD,
+	DEFAULT_MAX_LIVE,
 	formatDuration,
 	formatUsage,
 	isFailure,
 	isTerminal,
+	MAX_MAX_LIVE,
 	shortGoal,
+	type ContainmentVerdict,
 	type RunProgress,
 	type RunStatus,
 } from "./contract.ts";
@@ -28,14 +32,42 @@ import {
 	readMetaFile,
 	readOutcomeFile,
 	readSpecFile,
+	sendToRun,
 	startRun,
 	type RunHandle,
 	type RunOutcome,
 	type StartRequest,
 } from "./run.ts";
-import { delegateRoot, runPaths, writeJsonAtomic } from "./spawn.ts";
-import { identityAlive, processIdentity, type ProcessIdentity } from "./identity.ts";
+import { delegateRoot, readJson, runPaths, value, writeJsonAtomic, type RunPaths } from "./spawn.ts";
+import { identityAlive, probePid, processIdentity, type ProcessIdentity } from "./identity.ts";
 import { pruneRunRecords, type PruneResult } from "./retention.ts";
+
+/**
+ * Read a bounded positive integer from the environment.
+ *
+ * A malformed value falls back to the default instead of disabling the limit:
+ * a typo in `PI_DELEGATE_MAX_LIVE` must not become "unlimited".
+ */
+function boundedEnv(raw: string | undefined, fallback: number, min: number, max: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed)) return fallback;
+	return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
+
+/** How many delegations this session may keep live at once. */
+export function maxLive(env: NodeJS.ProcessEnv = process.env): number {
+	return boundedEnv(env.PI_DELEGATE_MAX_LIVE, DEFAULT_MAX_LIVE, 1, MAX_MAX_LIVE);
+}
+
+/** The default cumulative spend cap, in USD. 0 disables it. */
+export function maxCostUsd(env: NodeJS.ProcessEnv = process.env): number {
+	if (env.PI_DELEGATE_MAX_COST_USD === undefined || env.PI_DELEGATE_MAX_COST_USD.trim() === "") {
+		return DEFAULT_MAX_COST_USD;
+	}
+	const parsed = Number(env.PI_DELEGATE_MAX_COST_USD);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_COST_USD;
+}
 
 export interface RegistryHost {
 	sessionId: string;
@@ -62,6 +94,14 @@ export interface StartOptions {
 	scope?: "session" | "workspace";
 	isolated?: boolean;
 	inlineSettleMs?: number;
+	/** A command the parent runs to prove a `complete` verdict. */
+	verify?: { command: string };
+	/** A run id or child session to continue instead of starting cold. */
+	resumeFrom?: string;
+	/** Give the child its own git worktree. */
+	worktree?: boolean;
+	/** Cumulative spend cap in USD. Defaults to PI_DELEGATE_MAX_COST_USD. */
+	maxCostUsd?: number;
 	/** TUI hook: called when live progress changes. */
 	onProgress?: (progress: RunProgress, status: RunStatus) => void;
 }
@@ -89,9 +129,25 @@ export interface CancelOptions {
 
 export interface CancelResult {
 	outcomes: RunOutcome[];
-	verifiedGone: boolean;
+	/**
+	 * What was proven about the process trees.
+	 *
+	 * `verifiedGone: boolean` used to sit here, and on a platform without procfs
+	 * it was `true` for a tree nobody had looked at. Three states are the honest
+	 * shape: gone, leaked, unproven.
+	 */
+	containment: ContainmentVerdict | "not-run";
 	unknown: string[];
 	note?: string;
+}
+
+/** Fold per-run verdicts into one answer for a cancel call. */
+function combineContainment(outcomes: readonly RunOutcome[]): ContainmentVerdict | "not-run" {
+	const verdicts = outcomes.map((outcome) => outcome.containmentVerdict).filter(Boolean);
+	if (verdicts.length === 0) return "not-run";
+	if (verdicts.includes("leaked")) return "leaked";
+	if (verdicts.includes("unproven")) return "unproven";
+	return "gone";
 }
 
 const DELIVERY_WINDOW_MS = 150;
@@ -134,7 +190,75 @@ function liveOutcome(handle: RunHandle): RunOutcome {
 		exitCode: null,
 		signal: null,
 		containment: "fence",
+		verified: "not-run",
 	};
+}
+
+/** The owner record a claim file holds. */
+interface ClaimHolder {
+	pid: number;
+	sessionId: string;
+	identity?: ProcessIdentity;
+	at: number;
+}
+
+export type ClaimResult = "claimed" | "held" | "unavailable";
+
+/**
+ * Claim a record for this process, atomically.
+ *
+ * Reading the owner from meta.json and then writing a new one is not a claim:
+ * two sessions starting at the same moment both read "no live owner" and both
+ * write themselves as the owner. `open(..., 'wx')` is the atomic step the
+ * filesystem provides, and a holder that is provably dead is taken over.
+ */
+export function claimRun(paths: RunPaths, holder: ClaimHolder): ClaimResult {
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		let fd: number | undefined;
+		try {
+			fd = openSync(paths.lock, "wx", 0o600);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EEXIST") return "unavailable";
+			const existing = value(readJson<ClaimHolder>(paths.lock));
+			// A lock nobody can read is not a claim either: an empty or torn file is
+			// what a process killed mid-write leaves behind.
+			if (existing && holderAlive(existing)) return "held";
+			try {
+				unlinkSync(paths.lock);
+			} catch {
+				return "held";
+			}
+			continue;
+		}
+		try {
+			writeSync(fd, JSON.stringify(holder));
+		} finally {
+			closeSync(fd);
+		}
+		return "claimed";
+	}
+	return "held";
+}
+
+/** The claim file's contents, if it is readable. */
+export function readClaim(paths: RunPaths): ClaimHolder | undefined {
+	return value(readJson<ClaimHolder>(paths.lock));
+}
+
+/** Run paths for an id that came from a directory listing. */
+function pathsFor(runId: string): RunPaths {
+	return runPaths(runId);
+}
+
+/** Whether the process named by a claim file still exists. */
+export function holderAlive(holder: ClaimHolder): boolean {
+	if (holder.pid === process.pid) return true;
+	if (holder.identity) return identityAlive(holder.identity);
+	// No identity (a platform without procfs): a liveness probe is the honest
+	// answer, and an unknown answer keeps the claim rather than stealing it.
+	const probe = probePid(holder.pid);
+	return probe !== "gone";
 }
 
 export class RunRegistry {
@@ -181,8 +305,18 @@ export class RunRegistry {
 		return count;
 	}
 
-	/** Admit a run. Returns after admission plus the bounded inline window. */
+	/**
+	 * Admit a run. Returns after admission plus the bounded inline window.
+	 *
+	 * The admission gate comes first. `Promise.all` over fifty goals used to start
+	 * fifty children before anything noticed; the limit is read from the
+	 * environment per call, so a host can raise it without a reload.
+	 */
 	async start(options: StartOptions): Promise<RunHandle> {
+		const live = maxLive();
+		if (this.runningCount >= live) {
+			throw new Error(this.admissionRefusal(live));
+		}
 		const onProgress = options.onProgress;
 		const request: StartRequest = {
 			goal: options.goal,
@@ -190,6 +324,10 @@ export class RunRegistry {
 			context: options.context,
 			maxTurns: options.maxTurns,
 			timeoutMinutes: options.timeoutMinutes,
+			maxCostUsd: options.maxCostUsd ?? maxCostUsd(),
+			verify: options.verify,
+			resumeFrom: options.resumeFrom,
+			worktree: options.worktree,
 			model: options.model ?? this.host.parentModel,
 			modelSource: options.model ? "explicit" : this.host.parentModel ? "inherited" : "default",
 			thinking: options.thinking ?? this.host.thinking,
@@ -220,6 +358,24 @@ export class RunRegistry {
 		return handle;
 	}
 
+	/**
+	 * The refusal a caller reads when the gate is closed.
+	 *
+	 * It names what is running and how long it has been running, because the
+	 * decision a caller has to make is "wait, cancel, or raise the limit", and
+	 * each of those needs different information.
+	 */
+	private admissionRefusal(limit: number): string {
+		const live = this.list()
+			.filter((handle) => !isTerminal(handle.status))
+			.map((handle) => `${handle.runId} (${formatDuration(Date.now() - handle.startedAt)}, ${handle.progress.turns}/${handle.maxTurns} turns)`);
+		return [
+			`Too many live delegations: ${live.length} of ${limit} already running.`,
+			...live.map((line) => `  - ${line}`),
+			`Wait for one to settle, cancel one with delegate_cancel, or raise PI_DELEGATE_MAX_LIVE (currently ${limit}, maximum ${MAX_MAX_LIVE}).`,
+		].join("\n");
+	}
+
 	/** Attach a run that survived a previous Pi process. */
 	async adoptExisting(): Promise<RunHandle[]> {
 		let names: string[] = [];
@@ -248,21 +404,46 @@ export class RunRegistry {
 				}
 				continue;
 			}
-			if (identityAlive(meta.identity as ProcessIdentity | undefined)) {
-				const ownerAlive = identityAlive(meta.owner?.identity as ProcessIdentity | undefined);
-				if (ownerAlive) continue;
-			}
+			// A live owner elsewhere means this process only reads. On a platform
+			// without procfs identity is absent, so the claim file is what carries
+			// ownership across processes — and it is taken atomically.
+			// Ownership is the *parent's* liveness, not the supervisor's: a live
+			// supervisor whose owner is gone is exactly what adoption is for. The
+			// claim file is the second half of the question, because a platform
+			// without procfs has no owner identity to compare.
+			const existingClaim = readClaim(pathsFor(name));
+			const ownerAlive =
+				identityAlive(meta.owner?.identity as ProcessIdentity | undefined) ||
+				(existingClaim !== undefined && holderAlive(existingClaim));
+			if (ownerAlive) continue;
 			const spec = readSpecFile(name);
 			if (!spec) continue;
-			const handle = await attachRun(name, spec, {
-				onSettle: (outcome) => this.onSettle(outcome),
+			const paths = pathsFor(name);
+			const claim = claimRun(paths, {
+				pid: process.pid,
+				sessionId: this.host.sessionId,
+				identity: processIdentity(process.pid),
+				at: Date.now(),
 			});
-			if (!handle) {
+			if (claim === "held") continue;
+			const attached = await attachRun(
+				name,
+				spec,
+				{ onSettle: (outcome) => this.onSettle(outcome) },
+				meta,
+			);
+			if (attached.kind === "unproven") {
+				// Nothing observable either way. `lost` is a claim, and this platform
+				// cannot support it: a live workspace child used to be declared lost
+				// here on every start off Linux.
+				continue;
+			}
+			if (attached.kind === "gone") {
 				// No provable liveness: report lost once, never as completed.
 				const lost: RunOutcome = {
 					version: 1,
 					runId: name,
-					runDir: runPaths(name).dir,
+					runDir: paths.dir,
 					goal: meta.goal,
 					status: "lost",
 					turns: 0,
@@ -272,26 +453,45 @@ export class RunRegistry {
 					summary: "No exit record and no provable liveness: the delegation is lost, not complete.",
 					model: meta.model,
 					modelSource: meta.modelSource,
+					verified: "not-run",
 					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
 					exitCode: null,
 					signal: null,
 					containment: meta.containment,
 				};
-				writeJsonAtomic(runPaths(name).outcome, lost);
-				writeJsonAtomic(runPaths(name).meta, { ...meta, surfaced: true });
+				writeJsonAtomic(paths.outcome, lost);
+				writeJsonAtomic(paths.meta, { ...meta, surfaced: true });
 				this.enqueue(lost);
 				continue;
 			}
+			const handle = attached.handle;
 			this.handles.set(handle.runId, handle);
 			// Ownership moved. Record it: leaving the dead owner in place would let
 			// a second session opened in this directory adopt the same run again.
-			writeJsonAtomic(runPaths(name).meta, {
+			writeJsonAtomic(paths.meta, {
 				...meta,
 				owner: { pid: process.pid, sessionId: this.host.sessionId, identity: processIdentity(process.pid) },
 			});
+			// A record that was already sealed is reported too: the caller's job is
+			// to surface the verdict, and the handle carries it either way.
 			adopted.push(handle);
 		}
 		return adopted;
+	}
+
+	/**
+	 * Hand a live run a message.
+	 *
+	 * The parent writes the run's inbox; the child reads it at its next turn
+	 * start. There is no pipe in either direction, which is why this works across
+	 * a /reload and across processes without any of them holding a handle.
+	 */
+	send(runId: string, text: string): { ok: boolean; error?: string } {
+		const handle = this.handles.get(runId);
+		if (handle && isTerminal(handle.status)) {
+			return { ok: false, error: `the run has already settled (${handle.status})` };
+		}
+		return sendToRun(runId, text);
 	}
 
 	/** Reclaim disk from records this session has finished with. */
@@ -547,7 +747,6 @@ export class RunRegistry {
 		const unknown = ids.filter((id) => !this.handles.has(id) && !readOutcomeFile(id));
 		const known = ids.filter((id) => !unknown.includes(id));
 		const outcomes: RunOutcome[] = [];
-		let verifiedGone = true;
 		for (const id of known) {
 			const handle = this.handles.get(id);
 			if (!handle) {
@@ -561,10 +760,9 @@ export class RunRegistry {
 			}
 			const outcome = await handle.cancel("abort", options.graceMs);
 			outcomes.push(outcome);
-			if (outcome.leakedPids?.length) verifiedGone = false;
 		}
 		if (known.length > 0) this.consume(known);
-		const result: CancelResult = { outcomes, verifiedGone, unknown };
+		const result: CancelResult = { outcomes, containment: combineContainment(outcomes), unknown };
 		if (unknown.length > 0) result.note = `Unknown runs were ignored: ${unknown.join(", ")}`;
 		return result;
 	}

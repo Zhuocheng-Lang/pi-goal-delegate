@@ -36,3 +36,32 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  # Containment is the one guarantee that was platform-specific and silently
+  # wrong off Linux: cancellation reported "verified gone" while the child was
+  # still running, and workspace adoption reported a live run as lost. This job
+  # runs the cancellation and verdict suite on macOS, where /proc does not exist
+  # and the process group plus signal 0 is the whole observation.
+  containment:
+    name: containment (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Cancel, verify, and report absence
+        run: node --test tests/containment.test.mjs
+
+      - name: Live workspace adoption off procfs
+        run: node --test tests/gates.test.mjs

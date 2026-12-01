@@ -157,9 +157,9 @@ test("/delegate --isolated reaches the child command line", async (t) => {
 	delegateEnv(t, { name: "isolated" });
 	const cwd = projectDir(t, "cwd");
 	const h = harness(makeRegistry(t, cwd), cwd);
-	const { handle, spec } = await startOne(h, "isolated goal --isolated");
+	const { spec } = await startOne(h, "isolated goal --isolated");
 	assert.equal(spec.isolated, true);
-	const argv = JSON.parse(readFileSync(runPaths(handle.runId).argv, "utf8"));
+	const argv = spec.child;
 	assert.ok(argv.args.includes("--no-extensions"), "--isolated drops ambient extensions");
 	assert.ok(argv.args.includes("--no-skills"));
 	assert.ok(argv.args.includes("--no-mcp"));

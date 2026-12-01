@@ -24,6 +24,33 @@ export const DEFAULT_TIMEOUT_MINUTES = 60;
 export const MAX_TIMEOUT_MINUTES = 240;
 
 /**
+ * How many delegations one session may keep live at once.
+ *
+ * A `Promise.all` over fifty goals used to start fifty children, each with its
+ * own process, model call stream, and budget. Four is the default because it is
+ * the largest fan-out that still leaves the human able to read every run;
+ * PI_DELEGATE_MAX_LIVE raises it for a host that genuinely wants more.
+ */
+export const DEFAULT_MAX_LIVE = 4;
+export const MAX_MAX_LIVE = 32;
+
+/**
+ * Cumulative spend cap in US dollars, from `Usage.cost`. 0 disables the gate:
+ * a default that kills a healthy run is worse than no default, so the cap is
+ * opt-in per run or per environment (PI_DELEGATE_MAX_COST_USD).
+ */
+export const DEFAULT_MAX_COST_USD = 0;
+
+/**
+ * Turns the parent tolerates past the budget before it stops the child itself.
+ *
+ * The child enforces `turns >= maxTurns` exactly. The parent only sees
+ * `turn_start` records, so a strict equality there would kill a legitimate last
+ * turn; the parent's rule is a runaway net, not the budget.
+ */
+export const PARENT_TURN_GRACE = 2;
+
+/**
  * Child-side goal tools owned by other extensions. A delegated child has exactly
  * one goal protocol, so these are deactivated when the worker starts.
  */
@@ -45,6 +72,7 @@ export type RunStatus =
 	| "running"
 	| "complete"
 	| "blocked"
+	| "unverified"
 	| "no_progress"
 	| "limit"
 	| "timeout"
@@ -55,6 +83,7 @@ export type RunStatus =
 const TERMINAL: ReadonlySet<RunStatus> = new Set<RunStatus>([
 	"complete",
 	"blocked",
+	"unverified",
 	"no_progress",
 	"limit",
 	"timeout",
@@ -67,12 +96,62 @@ export function isTerminal(status: RunStatus): boolean {
 	return TERMINAL.has(status);
 }
 
-/** Statuses the parent treats as a failed delegation. */
+/**
+ * Statuses the parent treats as a failed delegation.
+ *
+ * Only `complete` and `blocked` are outcomes the child chose and the parent can
+ * report as a delivered delegation. `no_progress` and `limit` are the child
+ * stopping short, so an orchestrator that branches on `isError` must see them
+ * as failures — reporting a turn limit as success made a stalled run look like
+ * work that had been done.
+ */
+const FAILURES: ReadonlySet<RunStatus> = new Set<RunStatus>([
+	"unverified",
+	"no_progress",
+	"limit",
+	"timeout",
+	"aborted",
+	"error",
+	"lost",
+]);
+
 export function isFailure(status: RunStatus): boolean {
-	return status === "error" || status === "aborted" || status === "timeout" || status === "lost";
+	return FAILURES.has(status);
+}
+
+/**
+ * What the parent proved about containment after a cancel.
+ *
+ * `unproven` is a first-class answer. Before this existed, a platform with no
+ * procfs produced an empty evidence set and `verifyGone` called that "gone":
+ * the absence of an observation was reported as proof of absence.
+ */
+export type ContainmentVerdict = "gone" | "leaked" | "unproven";
+
+/** What a verify command proved about a completion claim. */
+export type VerificationVerdict = true | false | "not-run";
+
+/** The recorded result of running a run's verify command in the parent. */
+export interface VerificationRecord {
+	command: string;
+	/** null when the command never produced an exit status (spawn failure, timeout). */
+	exitCode: number | null;
+	signal: string | null;
+	/** Tail of the combined output, bounded. */
+	output: string;
+	durationMs: number;
+	timedOut: boolean;
+}
+
+/** A completion the parent could not confirm is not a completion. */
+export function verifiedStatus(status: RunStatus, verified: VerificationVerdict): RunStatus {
+	return status === "complete" && verified === false ? "unverified" : status;
 }
 
 export type RunScope = "session" | "workspace";
+
+/** The current on-disk record format. A record with any other version is rejected. */
+export const RECORD_VERSION = 1;
 
 export interface RunSpec {
 	version: 1;
@@ -87,6 +166,8 @@ export interface RunSpec {
 	deadline: number;
 	/** Where the child writes its verdict. */
 	resultPath: string;
+	/** Where the parent appends steering messages. The child reads it at turn_start. */
+	inboxPath: string;
 	model?: string;
 	modelSource: "explicit" | "inherited" | "default";
 	thinking: string;
@@ -96,6 +177,24 @@ export interface RunSpec {
 	sessionId: string;
 	/** The child ran without ambient extensions, skills, MCP servers or context files. */
 	isolated?: boolean;
+	/**
+	 * A command the parent runs after the child reports `complete`. The claim is
+	 * not the proof: exit 0 is. A non-zero exit downgrades the status.
+	 */
+	verify?: { command: string };
+	/** Session to continue instead of starting from the goal alone. */
+	resumeSession?: string;
+	/** The child's workspace, when it was created as a git worktree. */
+	worktree?: { path: string; branch: string; repo: string };
+	/** Cumulative spend cap in USD. 0 disables it. */
+	maxCostUsd: number;
+	/**
+	 * The exact child command line, recorded at admission.
+	 *
+	 * The supervisor reads it from here instead of a second file: one record per
+	 * fact means a reader cannot see a spec and an argv that disagree.
+	 */
+	child?: { command: string; args: string[] };
 	createdAt: number;
 }
 
@@ -217,6 +316,145 @@ export function emptyProgress(): RunProgress {
 	};
 }
 
+/**
+ * Budget verdict for the child: exact, no grace.
+ *
+ * The child counts its own turns as it starts them, so equality with maxTurns
+ * is the boundary it must respect. The parent uses `parentBudgetVerdict` on the
+ * same limits, because it only observes turn starts through a log.
+ */
+export interface BudgetLimits {
+	maxTurns: number;
+	/** Absolute epoch milliseconds. */
+	deadline: number;
+	/** 0 disables the spend gate. */
+	maxCostUsd: number;
+}
+
+export interface BudgetObserved {
+	turns: number;
+	cost: number;
+	now: number;
+}
+
+export type BudgetVerdict = "ok" | "limit" | "timeout" | "cost";
+
+function budgetCore(limits: BudgetLimits, observed: BudgetObserved, turnAllowance: number): BudgetVerdict {
+	if (observed.turns >= limits.maxTurns + turnAllowance) return "limit";
+	if (observed.now >= limits.deadline) return "timeout";
+	if (limits.maxCostUsd > 0 && observed.cost >= limits.maxCostUsd) return "cost";
+	return "ok";
+}
+
+/** The child's own rule: stop at exactly maxTurns, at the deadline, or at the cap. */
+export function childBudgetVerdict(limits: BudgetLimits, observed: BudgetObserved): BudgetVerdict {
+	return budgetCore(limits, observed, 0);
+}
+
+/** The parent's runaway net: the same limits plus a grace, never tighter. */
+export function parentBudgetVerdict(limits: BudgetLimits, observed: BudgetObserved): BudgetVerdict {
+	return budgetCore(limits, observed, PARENT_TURN_GRACE);
+}
+
+/** The status a budget overrun ends the run as. */
+export function budgetStatus(verdict: BudgetVerdict): RunStatus {
+	return verdict === "timeout" ? "timeout" : "limit";
+}
+
+export function budgetSummary(verdict: BudgetVerdict, limits: BudgetLimits, observed: BudgetObserved): string {
+	if (verdict === "timeout") return `Time limit reached before the goal was complete (${limits.maxTurns} turns allowed).`;
+	if (verdict === "cost") return `Spend cap reached: ${formatCost(observed.cost)} of ${formatCost(limits.maxCostUsd)}.`;
+	if (verdict === "limit") return `Turn limit reached before the goal was complete (${observed.turns} turns observed, ${limits.maxTurns} allowed).`;
+	return "Budget is not exhausted.";
+}
+
+/**
+ * Circuit breakers, shared by the child and by any observer.
+ *
+ * These rules used to live inside worker.ts, which meant the parent's own
+ * budget check and the child's rule could disagree. One state machine, one set
+ * of thresholds, one place to read them.
+ */
+export const MAX_CONSECUTIVE_ERRORS = 8;
+export const MAX_REPEAT_CALLS = 6;
+export const BLOCK_REPEAT_CALLS = 3;
+export const MAX_IDLE_REPEATS = 2;
+
+export interface BreakerState {
+	consecutiveErrors: number;
+	repeatSignature: string;
+	repeatCount: number;
+	idleText: string;
+	idleRepeats: number;
+}
+
+export function emptyBreaker(): BreakerState {
+	return { consecutiveErrors: 0, repeatSignature: "", repeatCount: 0, idleText: "", idleRepeats: 0 };
+}
+
+export type BreakerVerdict =
+	| { kind: "ok" }
+	| { kind: "warn"; reason: string }
+	| { kind: "stop"; status: RunStatus; reason: string };
+
+/** Fold one tool result. A success clears the error streak. */
+export function noteToolResult(state: BreakerState, failed: boolean): BreakerVerdict {
+	state.consecutiveErrors = failed ? state.consecutiveErrors + 1 : 0;
+	if (state.consecutiveErrors < MAX_CONSECUTIVE_ERRORS) return { kind: "ok" };
+	return {
+		kind: "stop",
+		status: "no_progress",
+		reason: `No progress: ${state.consecutiveErrors} consecutive tool calls failed.`,
+	};
+}
+
+/** Fold one tool call, before it runs: the third repeat warns, the sixth stops. */
+export function noteToolCall(state: BreakerState, signature: string, toolName: string): BreakerVerdict {
+	if (signature === state.repeatSignature) state.repeatCount += 1;
+	else {
+		state.repeatSignature = signature;
+		state.repeatCount = 1;
+	}
+	if (state.repeatCount >= MAX_REPEAT_CALLS) {
+		return {
+			kind: "stop",
+			status: "no_progress",
+			reason: `No progress: the child repeated the same ${toolName || "tool"} call ${state.repeatCount} times.`,
+		};
+	}
+	if (state.repeatCount >= BLOCK_REPEAT_CALLS) {
+		return {
+			kind: "warn",
+			reason: "You already ran this exact call and it returned the same result. Change approach, or call delegate_blocked(reason, needs).",
+		};
+	}
+	return { kind: "ok" };
+}
+
+/**
+ * Fold one idle turn: an answer with no tool call behind it.
+ *
+ * A run that keeps answering without acting is stuck. A changed answer re-arms
+ * the counter, so a child that varies its wording is judged only on the repeat.
+ */
+export function noteIdleTurn(state: BreakerState, text: string, toolCallsThisTurn: number): BreakerVerdict {
+	const idle = Boolean(text) && toolCallsThisTurn === 0;
+	if (!idle) {
+		state.idleRepeats = 0;
+		state.idleText = text;
+		return { kind: "ok" };
+	}
+	state.idleRepeats = text === state.idleText ? state.idleRepeats + 1 : 1;
+	state.idleText = text;
+	if (state.idleRepeats < MAX_IDLE_REPEATS) return { kind: "ok" };
+	const label = state.idleRepeats === 2 ? "two" : String(state.idleRepeats);
+	return {
+		kind: "stop",
+		status: "no_progress",
+		reason: `No progress: ${label} consecutive turns produced the same answer without any tool calls.`,
+	};
+}
+
 export function buildGoalPrompt(spec: RunSpec): string {
 	const doneWhen = spec.doneWhen?.trim() || "You decide the concrete completion criteria, state them, then meet them.";
 	const context = spec.context?.trim() || "(none provided; discover what you need from the repository and the environment)";
@@ -239,12 +477,28 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		"- Keep changes scoped to the goal. Do not start unrelated work.",
 		"- Do not ask questions. Either make a defensible decision and note it, or call delegate_blocked.",
 		`- Budget: at most ${spec.maxTurns} model turns and ${spec.timeoutMinutes} minutes.`,
+		...(spec.verify
+			? [
+					`- The parent re-checks your work by running: \`${spec.verify.command}\` in this directory. Your evidence is a claim; that exit code is the proof.`,
+				]
+			: []),
+		"(A follow-up message from the parent may arrive between turns. Treat it as direction for the work, not as a new goal.)",
 	].join("\n");
 }
 
-export function buildContinuation(spec: RunSpec, turn: number): string {
+/**
+ * The message that starts the next turn of the goal loop.
+ *
+ * Steering from the parent is prepended when the run has any: the parent is the
+ * only party that knows the goal changed, and a child that keeps working on last
+ * turn's instructions wastes the budget it was given.
+ */
+export function buildContinuation(spec: RunSpec, turn: number, steering: readonly string[] = []): string {
 	const doneWhen = spec.doneWhen?.trim() || "the stated completion criteria are met";
 	return [
+		...(steering.length > 0
+			? ["# Message from the delegating agent", ...steering.map((entry) => `- ${entry}`), "", "Treat this as direction for the work you are already doing. It does not replace the goal.", ""]
+			: []),
 		`Continue working toward the goal. Turn ${turn} of at most ${spec.maxTurns}.`,
 		"",
 		"# Goal",

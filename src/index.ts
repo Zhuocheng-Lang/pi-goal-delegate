@@ -1,11 +1,14 @@
 /**
  * delegate - bounded cognitive delegation with a verification contract.
  *
- * Three primitives on the same seam pi-async-shell uses:
+ * Six primitives on the same seam pi-async-shell uses:
  *
  *   delegate_start   admit a child and return a handle (about one second)
+ *   delegate_list    what is running, and how each run ended
  *   delegate_await   narrow the wait for this tool call (<= 50s, never cancels)
- *   delegate_cancel  ladder + verified absence of the process tree
+ *   delegate_send    hand a running child one message, read at its next turn
+ *   delegate_cancel  ladder + containment verdict
+ *   (child side)     delegate_complete, delegate_blocked
  *
  * codemode owns orchestration: parallel starts, control flow, fan-out. This
  * extension owns the contract with the child: what goal, what evidence, what
@@ -14,17 +17,20 @@
  * Layout:
  *   index.ts      tool and command registration (discovered by Pi)
  *   command.ts    /delegate for the TUI
- *   registry.ts   handles, claims, coalesced completion, /reload handoff
+ *   registry.ts   handles, claims, coalesced completion, admission gate, /reload handoff
  *   run.ts        admission, live tail, cancellation ladder, sealed outcome
  *   spawn.ts      run directory layout, child argv, detached supervisor spawn
- *   supervisor.mjs detached owner of the child output and exit record
- *   identity.ts   procfs identity, process-tree fence, verified absence
+ *   supervisor.mjs detached owner of the child output and of state.json
+ *   identity.ts   procfs identity, process-tree fence, containment verdict
  *   events.ts     the child JSON event stream: turns, usage, last text
  *   worker.ts     child-side goal loop (loaded into the child with -e)
- *   contract.ts   statuses, usage shape, prompt text shared by both sides
+ *   verify.ts     the parent's own check on a completion claim
+ *   worktree.ts   a checkout of its own for a child that asks for one
+ *   contract.ts   statuses, budgets, breakers, prompt text shared by both sides
+ *   retention.ts  reclaim run records by age, count and bytes
  *
- * Artifacts per run: <agentDir>/delegate/<runId>/{spec,argv,meta,pid,result,outcome,exit}.json
- *                   plus child.jsonl and child.log.
+ * Artifacts per run: <agentDir>/delegate/<runId>/{spec,meta,state,result,outcome}.json
+ *                   plus child.jsonl, child.log, inbox.jsonl, owner.lock.
  */
 
 import { resolve } from "node:path";
@@ -32,22 +38,25 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerDelegateCommand } from "./command.ts";
 import {
+	DEFAULT_MAX_COST_USD,
 	DEFAULT_MAX_TURNS,
 	DEFAULT_TIMEOUT_MINUTES,
+	isFailure,
 	MAX_MAX_TURNS,
 	MAX_TIMEOUT_MINUTES,
 	SPEC_ENV,
-	type RunStatus,
 } from "./contract.ts";
 import {
 	acquireRegistry,
 	discardHandoff,
 	forgetRegistry,
+	maxCostUsd,
 	publishHandoff,
 	type RegistryHost,
 } from "./registry.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle, type RunOutcome } from "./run.ts";
+import { gitAvailable } from "./worktree.ts";
 
 const STATUS_KEY = "delegate";
 const DEFAULT_INLINE_SETTLE_MS = 1000;
@@ -62,6 +71,21 @@ const usageSchema = Type.Object({
 	cost: Type.Number(),
 });
 
+const verificationSchema = Type.Object({
+	command: Type.String(),
+	exitCode: Type.Union([Type.Number(), Type.Null()]),
+	signal: Type.Union([Type.String(), Type.Null()]),
+	output: Type.String(),
+	durationMs: Type.Number(),
+	timedOut: Type.Boolean(),
+});
+
+const worktreeSchema = Type.Object({
+	path: Type.String(),
+	branch: Type.String(),
+	repo: Type.String(),
+});
+
 const outcomeSchema = Type.Object({
 	runId: Type.String(),
 	runDir: Type.String(),
@@ -73,16 +97,22 @@ const outcomeSchema = Type.Object({
 	durationMs: Type.Number(),
 	summary: Type.String(),
 	evidence: Type.Optional(Type.String()),
+	needs: Type.Optional(Type.String()),
+	verified: Type.Union([Type.Boolean(), Type.Literal("not-run")]),
+	verification: Type.Optional(verificationSchema),
 	sessionFile: Type.Optional(Type.String()),
+	resumeSession: Type.Optional(Type.String()),
 	model: Type.Optional(Type.String()),
 	modelSource: Type.String(),
 	usage: usageSchema,
 	exitCode: Type.Union([Type.Number(), Type.Null()]),
 	signal: Type.Union([Type.String(), Type.Null()]),
 	containment: Type.String(),
+	containmentVerdict: Type.Optional(Type.String()),
 	leakedPids: Type.Optional(Type.Array(Type.Number())),
 	logCapReached: Type.Optional(Type.Boolean()),
 	settledInline: Type.Optional(Type.Boolean()),
+	worktree: Type.Optional(worktreeSchema),
 	error: Type.Optional(Type.String()),
 });
 
@@ -98,10 +128,6 @@ function asJson(value: unknown): Json {
 
 function modelLabel(ctx: ExtensionContext): string | undefined {
 	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-}
-
-function isFailureStatus(status: RunStatus): boolean {
-	return status === "error" || status === "aborted" || status === "timeout" || status === "lost";
 }
 
 /** A uniform shape for a run that may still be live. */
@@ -124,7 +150,20 @@ function view(handle: RunHandle): RunOutcome {
 		exitCode: null,
 		signal: null,
 		containment: "fence",
+		verified: "not-run",
 	};
+}
+
+/** The line a cancel prints for one run: what was measured, not what was hoped. */
+export function containmentLine(verdict: string | undefined, leaked: number[] | undefined): string {
+	if (verdict === "gone") return "Containment: verified gone. No process from the run survived.";
+	if (verdict === "leaked") {
+		return `Containment: LEAKED. ${leaked?.length ?? 0} process(es) survived the fence: ${(leaked ?? []).join(", ")}`;
+	}
+	if (verdict === "unproven") {
+		return "Containment: UNPROVEN. This platform exposes no process table, so absence could not be proven. Do not report the tree as gone.";
+	}
+	return "Containment: not measured (nothing was cancelled).";
 }
 
 export default function delegateExtension(pi: ExtensionAPI) {
@@ -185,7 +224,9 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			"When a goal is self-contained and needs multi-turn work in a clean context, call delegate_start. Keep one-shot questions inline.",
 			"After delegate_start returns a live handle, end the turn and let the delegate-completion message resume the conversation.",
 			"Pass a falsifiable doneWhen and limit context to facts the child cannot discover from the repository.",
+			"Pass verify with the exact command that proves the goal when a check exists: the parent runs it, and a failed check downgrades the run to unverified.",
 			"When the child needs a cheaper model or a different provider, pass model explicitly.",
+			"At most PI_DELEGATE_MAX_LIVE delegations run at once (default 4). A start over the limit is refused with the live runs listed.",
 		],
 		parameters: Type.Object({
 			goal: Type.String({ description: "One self-contained objective. The child receives only goal, doneWhen, and context." }),
@@ -200,6 +241,12 @@ export default function delegateExtension(pi: ExtensionAPI) {
 					description: "Facts the child cannot discover from the repository: prior decisions, paths, constraints, and files to leave unchanged.",
 				}),
 			),
+			verify: Type.Optional(
+				Type.String({
+					description:
+						"A shell command that proves the goal, run by the parent in the child's directory after the child reports complete. Exit 0 is the proof; anything else reports the run as unverified.",
+				}),
+			),
 			maxTurns: Type.Optional(
 				Type.Integer({
 					minimum: 1,
@@ -212,6 +259,12 @@ export default function delegateExtension(pi: ExtensionAPI) {
 					minimum: 1,
 					maximum: MAX_TIMEOUT_MINUTES,
 					description: "Wall-clock limit in minutes. Default 60. Enforced by both parent and child.",
+				}),
+			),
+			maxCostUsd: Type.Optional(
+				Type.Number({
+					minimum: 0,
+					description: "Cumulative spend cap in US dollars, from provider usage cost. 0 disables it. Defaults to PI_DELEGATE_MAX_COST_USD.",
 				}),
 			),
 			model: Type.Optional(
@@ -234,6 +287,18 @@ export default function delegateExtension(pi: ExtensionAPI) {
 						"Start the child without ambient extensions, skills, MCP servers, and context files, keeping only protocol and built-in tools. Default false.",
 				}),
 			),
+			worktree: Type.Optional(
+				Type.Boolean({
+					description:
+						"Give the child its own git worktree and branch (delegate/<runId>), so parallel children cannot overwrite each other's files. Requires git. Default false.",
+				}),
+			),
+			resumeFrom: Type.Optional(
+				Type.String({
+					description:
+						"Continue a previous child instead of starting cold: a run id whose child session is reused, or a session file path. Default none.",
+				}),
+			),
 			inlineSettleMs: Type.Optional(
 				Type.Integer({
 					minimum: 0,
@@ -249,6 +314,9 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (params.scope && params.scope !== "session" && params.scope !== "workspace") {
 				throw new Error("scope must be session or workspace.");
 			}
+			if (params.worktree && !gitAvailable()) {
+				throw new Error("worktree: true needs git on PATH, and git did not run.");
+			}
 			const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 			const registry = registryFor(ctx);
 			const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
@@ -257,13 +325,17 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				goal,
 				doneWhen: params.doneWhen,
 				context: params.context,
+				verify: params.verify ? { command: params.verify } : undefined,
 				maxTurns,
 				timeoutMinutes,
+				maxCostUsd: params.maxCostUsd ?? maxCostUsd(),
 				model: params.model,
 				tools: params.tools,
 				cwd,
 				scope: params.scope === "workspace" ? "workspace" : "session",
 				isolated: params.isolated,
+				worktree: params.worktree,
+				resumeFrom: params.resumeFrom,
 				inlineSettleMs: params.inlineSettleMs ?? DEFAULT_INLINE_SETTLE_MS,
 				onProgress: (progress) => {
 					const preview = progress.lastText ? ` · ${progress.lastText.slice(0, 90)}` : "";
@@ -281,16 +353,84 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				: [
 						`delegate started · ${handle.runId} · ${handle.model ?? "default model"}`,
 						`Goal: ${goal}`,
-						`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes`,
+						`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes${params.verify ? `, verified by \`${params.verify}\`` : ""}`,
+						...(handle.resumeSession ? [`Continues session: ${handle.resumeSession}`] : []),
 						"",
-						"The child runs in its own process. End the turn: its completion arrives as a delegate-completion message. To wait inside one tool call, call delegate_await with waitMs up to 50000.",
+						"The child runs in its own process. End the turn: its completion arrives as a delegate-completion message. To wait inside one tool call, call delegate_await with waitMs up to 50000. To redirect it, call delegate_send.",
 					].join("\n");
 			const outcome = view(handle);
 			return {
 				content: [{ type: "text" as const, text }],
 				structuredContent: asJson({ ...outcome, settledInline: settled }),
 				details: { runId: handle.runId, status: outcome.status, turns: outcome.turns, maxTurns },
-				isError: isFailureStatus(outcome.status),
+				isError: isFailure(outcome.status),
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "delegate_list",
+		label: "List Delegations",
+		description:
+			"List every delegation this session knows about, live or settled, with status, turns, cost, and how a completion was verified. Reading a run's state does not claim or cancel it.",
+		promptSnippet: "List delegations in this session without waiting on them",
+		promptGuidelines: [
+			"Call delegate_list to see what is already running before starting more work, and to recover a run id without waiting.",
+			"A listed run is not consumed: unlike delegate_await, listing never claims the completion message.",
+		],
+		parameters: Type.Object({
+			includeSettled: Type.Optional(
+				Type.Boolean({ description: "Include runs that already settled. Default true." }),
+			),
+		}),
+		outputSchema: Type.Object({
+			runs: Type.Array(
+				Type.Object({
+					runId: Type.String(),
+					status: Type.String(),
+					scope: Type.String(),
+					turns: Type.Number(),
+					maxTurns: Type.Number(),
+					durationMs: Type.Number(),
+					goal: Type.String(),
+					verified: Type.String(),
+					resumeSession: Type.Optional(Type.String()),
+					worktree: Type.Optional(Type.String()),
+				}),
+			),
+			live: Type.Number(),
+			note: Type.Optional(Type.String()),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const registry = registryFor(ctx);
+			const includeSettled = params.includeSettled ?? true;
+			const handles = registry.list().filter((handle) => includeSettled || !handle.outcome);
+			refreshStatus(ctx, registry);
+			const runs = handles.map((handle) => {
+				const outcome = handle.outcome;
+				return {
+					runId: handle.runId,
+					status: outcome?.status ?? handle.status,
+					scope: handle.scope,
+					turns: outcome?.turns ?? handle.progress.turns,
+					maxTurns: handle.maxTurns,
+					durationMs: outcome?.durationMs ?? Date.now() - handle.startedAt,
+					goal: handle.goal,
+					verified: String(outcome?.verified ?? "not-run"),
+					resumeSession: outcome?.sessionFile ?? handle.resumeSession,
+					worktree: outcome?.worktree?.path,
+				};
+			});
+			const live = registry.runningCount;
+			const lines = registry.lines();
+			const text =
+				lines.length === 0
+					? "No delegations in this session."
+					: [`${live} live · ${lines.length} total`, "", ...lines].join("\n");
+			return {
+				content: [{ type: "text" as const, text }],
+				structuredContent: asJson({ runs, live }),
+				details: { live, total: lines.length },
 			};
 		},
 	});
@@ -340,10 +480,46 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (result.unknown.length > 0) lines.push("", `Unknown runs: ${result.unknown.join(", ")}`);
 			if (result.note) lines.push("", result.note);
 			if (lines.length === 0) lines.push("No delegation matched those run ids.");
+			const anyFailure = result.outcomes.some((outcome) => isFailure(outcome.status));
 			return {
 				content: [{ type: "text" as const, text: lines.join("\n") }],
 				structuredContent: asJson(result),
 				details: { settled: result.settled, timedOutWaiting: result.timedOutWaiting },
+				isError: anyFailure,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "delegate_send",
+		label: "Send To Delegation",
+		description:
+			"Hand a running delegated child one message. The child reads it at its next turn start and treats it as direction for the work, not as a new goal. Delivered through the run directory, so it works across /reload and across processes.",
+		promptSnippet: "Send one message to a running delegation",
+		promptGuidelines: [
+			"Use delegate_send to correct course on a running child instead of cancelling and starting again.",
+			"A message is not a question: the child cannot answer, and it cannot be interrupted mid-turn.",
+		],
+		parameters: Type.Object({
+			runId: Type.String({ description: "The run to message." }),
+			text: Type.String({ maxLength: 8000, description: "What the child should do differently, in one or two sentences." }),
+		}),
+		outputSchema: Type.Object({
+			ok: Type.Boolean(),
+			runId: Type.String(),
+			error: Type.Optional(Type.String()),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const registry = registryFor(ctx);
+			const result = registry.send(params.runId, params.text);
+			const text = result.ok
+				? `Sent to ${params.runId}. The child reads it at its next turn start.`
+				: `Could not send to ${params.runId}: ${result.error ?? "unknown error"}.`;
+			return {
+				content: [{ type: "text" as const, text }],
+				structuredContent: asJson({ ok: result.ok, runId: params.runId, error: result.error }),
+				details: { ok: result.ok },
+				isError: !result.ok,
 			};
 		},
 	});
@@ -352,17 +528,18 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_cancel",
 		label: "Cancel Delegations",
 		description:
-			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a verification check that no descendant pid survived.",
-		promptSnippet: "Cancel delegated goals and verify the process tree is gone",
+			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a containment verdict. The verdict is 'gone' only when the tree was observed absent; where no process table exists it is 'unproven', never a claim.",
+		promptSnippet: "Cancel delegated goals and report what was proven about the tree",
 		promptGuidelines: [
-			"When a delegation is no longer needed or is stuck, call delegate_cancel to terminate and verify its process tree.",
+			"When a delegation is no longer needed or is stuck, call delegate_cancel to terminate it.",
+			"Report the containment verdict as measured: 'unproven' means the platform cannot prove absence, so do not describe the tree as gone.",
 		],
 		parameters: Type.Object({
 			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: "One run id, an array of run ids, or the string all." }),
 			graceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000, description: "Grace period between the graceful signal and the fence. Default 3000." })),
 		}),
 		outputSchema: Type.Object({
-			verifiedGone: Type.Boolean(),
+			containment: Type.String(),
 			outcomes: Type.Array(outcomeSchema),
 			unknown: Type.Array(Type.String()),
 			note: Type.Optional(Type.String()),
@@ -377,26 +554,34 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (runIds.length === 0) {
 				return {
 					content: [{ type: "text" as const, text: "No running delegations to cancel." }],
-					structuredContent: asJson({ verifiedGone: true, outcomes: [], unknown: [] }),
+					structuredContent: asJson({ containment: "not-run", outcomes: [], unknown: [] }),
 					details: {},
 				};
 			}
 			const result = await registry.cancelRuns({ runIds, graceMs: params.graceMs });
 			refreshStatus(ctx, registry);
 			const lines = result.outcomes.map((outcome) => formatOutcome(outcome));
-			lines.push("", result.verifiedGone ? "Process tree verified gone." : "WARNING: some descendants survived the fence.");
+			lines.push("", containmentLine(result.containment, leakedOf(result.outcomes)));
 			if (result.note) lines.push(result.note);
 			return {
 				content: [{ type: "text" as const, text: lines.join("\n") }],
 				structuredContent: asJson(result),
-				details: { verifiedGone: result.verifiedGone },
+				details: { containment: result.containment },
+				// A cancellation that leaked is a failed cancellation. Reporting it
+				// as a clean tool result is the same class of bug as reporting
+				// `unproven` as `gone`.
+				isError: result.containment === "leaked",
 			};
 		},
 	});
 
 	registerDelegateCommand(pi, {
 		registryFor,
-		defaults: { maxTurns: DEFAULT_MAX_TURNS, timeoutMinutes: DEFAULT_TIMEOUT_MINUTES },
+		defaults: {
+			maxTurns: DEFAULT_MAX_TURNS,
+			timeoutMinutes: DEFAULT_TIMEOUT_MINUTES,
+			maxCostUsd: DEFAULT_MAX_COST_USD,
+		},
 	});
 
 	pi.on("session_start", async (event, ctx) => {
@@ -437,4 +622,11 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		await registry.cancelSessionRuns();
 		forgetRegistry(registry.sessionId);
 	});
+}
+
+/** Every pid a cancel could not prove gone, deduplicated. */
+function leakedOf(outcomes: RunOutcome[]): number[] {
+	const pids = new Set<number>();
+	for (const outcome of outcomes) for (const pid of outcome.leakedPids ?? []) pids.add(pid);
+	return [...pids];
 }

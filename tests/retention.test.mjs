@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { identityAlive, processIdentity } from "../src/identity.ts";
 import {
 	DEFAULT_KEEP_RUNS,
+	DEFAULT_MAX_BYTES,
 	DEFAULT_RETENTION_DAYS,
 	MIN_AGE_MS,
 	pruneRunRecords,
@@ -52,7 +53,12 @@ function makeRecord(root, runId, { ageMs = DAY, sealed = true, identity } = {}) 
 	};
 	if (identity) meta.identity = identity;
 	writeFileSync(join(dir, "meta.json"), JSON.stringify(meta));
-	if (sealed) writeFileSync(join(dir, "exit.json"), JSON.stringify({ exitCode: 0, signal: null, endedAt: Date.now() }));
+	// The supervisor's record, in the shape it writes: no exit means the run is
+	// still in flight, which is what the liveness rules read.
+	writeFileSync(
+		join(dir, "state.json"),
+		JSON.stringify(sealed ? { version: 1, runId, exit: { exitCode: 0, signal: null, endedAt: Date.now() }, sealedAt: Date.now() } : { version: 1, runId }),
+	);
 	return dir;
 }
 
@@ -139,18 +145,52 @@ test("retention: only run directories are considered", (t) => {
 	assert.equal(existsSync(join(root, "dl_file_0001")), true, "a file with a run-like name is not a record");
 });
 
+test("retention: the total byte cap removes the oldest records first", (t) => {
+	const root = tempDir(t, "delegate-retention-bytes");
+	// Three sealed records of about 4400 bytes each, oldest first. A 5000-byte cap
+	// has to drop two of them: count and age are both satisfied, only size is not.
+	for (let index = 0; index < 3; index += 1) {
+		const dir = makeRecord(root, "dl_bytes_000" + index, { ageMs: (30 - index) * DAY });
+		writeFileSync(join(dir, "child.jsonl"), "x".repeat(4000));
+	}
+	const result = pruneRunRecords({ root, maxAgeDays: 0, keepRuns: 100, maxBytes: 5000 });
+	assert.deepEqual(result.removed, ["dl_bytes_0000", "dl_bytes_0001"], "the oldest go first");
+	assert.equal(existsSync(join(root, "dl_bytes_0002")), true, "the newest record stays");
+	assert.ok(result.bytesFreed >= 8000, "the freed bytes are reported: " + result.bytesFreed);
+	assert.ok(result.bytesScanned >= 12_000, "the scanned bytes are reported: " + result.bytesScanned);
+});
+
+test("retention: the byte cap never removes a live record", (t) => {
+	const root = tempDir(t, "delegate-retention-bytes-live");
+	const live = makeRecord(root, "dl_bytelive_01", {
+		ageMs: 30 * DAY,
+		sealed: false,
+		identity: processIdentity(process.pid),
+	});
+	writeFileSync(join(live, "child.jsonl"), "x".repeat(50_000));
+	const sealed = makeRecord(root, "dl_byteold_01", { ageMs: 20 * DAY });
+	writeFileSync(join(sealed, "child.jsonl"), "x".repeat(1000));
+
+	const result = pruneRunRecords({ root, maxAgeDays: 0, keepRuns: 100, maxBytes: 1000 });
+	assert.deepEqual(result.removed, ["dl_byteold_01"], "only the removable record pays for the cap");
+	assert.equal(existsSync(live), true, "a live record is not a candidate, whatever it costs");
+	assert.deepEqual(result.live, ["dl_bytelive_01"]);
+});
+
 test("retention: a missing root is not an error", () => {
 	const result = pruneRunRecords({ root: join(tmpdir(), "delegate-no-such-root-" + process.pid) });
-	assert.deepEqual(result, { scanned: 0, removed: [], kept: 0, live: [] });
+	assert.deepEqual(result, { scanned: 0, removed: [], kept: 0, live: [], bytesFreed: 0, bytesScanned: 0 });
 });
 
 test("retention: the policy reads the environment and ignores nonsense", () => {
 	const defaults = retentionPolicy({});
 	assert.equal(defaults.keepRuns, DEFAULT_KEEP_RUNS);
 	assert.equal(defaults.maxAgeDays, DEFAULT_RETENTION_DAYS);
+	assert.equal(defaults.maxBytes, DEFAULT_MAX_BYTES);
 	assert.deepEqual(retentionPolicy({ PI_DELEGATE_MAX_RUNS: "3", PI_DELEGATE_RETENTION_DAYS: "0" }), {
 		keepRuns: 3,
 		maxAgeDays: 0,
+		maxBytes: DEFAULT_MAX_BYTES,
 	});
 	assert.deepEqual(retentionPolicy({ PI_DELEGATE_MAX_RUNS: "many", PI_DELEGATE_RETENTION_DAYS: "-2" }), defaults);
 	assert.deepEqual(retentionPolicy({ PI_DELEGATE_MAX_RUNS: "", PI_DELEGATE_RETENTION_DAYS: "  " }), defaults);

@@ -28,7 +28,7 @@ const LOG_TAIL_BYTES = 64 * 1024;
 export interface DelegateCommandOptions {
 	/** The registry of the session this command runs in. */
 	registryFor: (ctx: ExtensionCommandContext) => RunRegistry;
-	defaults: { maxTurns: number; timeoutMinutes: number };
+	defaults: { maxTurns: number; timeoutMinutes: number; maxCostUsd?: number };
 }
 
 const USAGE = [
@@ -41,19 +41,37 @@ const USAGE = [
 	"  --done <criteria>      explicit completion criteria",
 	"  --context <facts>      only what the child cannot discover itself",
 	"  --tools <list>         child tool allowlist, e.g. read,grep",
+	"  --verify <command>     command the parent runs to prove a complete verdict",
+	"  --cost <usd>           cumulative spend cap, 0 disables it",
 	"  --scope <session|workspace>  workspace survives Pi exiting",
 	"  --isolated             no ambient extensions, skills, MCP servers, or context files",
+	"  --worktree             give the child its own git worktree and branch",
+	"  --resume <id|session>  continue a previous child session",
 	"  --cwd <dir>            child working directory, relative to the session directory",
 	"",
 	"Put -- on its own to end options when the goal itself contains --words.",
 	"",
-	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate cancel <id|prefix|all>",
+	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate send <id> <text> · /delegate cancel <id|prefix|all>",
 ].join("\n");
 
-const KNOWN_FLAGS = new Set(["model", "turns", "minutes", "done", "context", "tools", "scope", "isolated", "cwd"]);
+const KNOWN_FLAGS = new Set([
+	"model",
+	"turns",
+	"minutes",
+	"cost",
+	"done",
+	"context",
+	"verify",
+	"tools",
+	"scope",
+	"isolated",
+	"worktree",
+	"resume",
+	"cwd",
+]);
 
 /** Flags that stand alone; their value is their presence. */
-const BOOLEAN_FLAGS = new Set(["isolated"]);
+const BOOLEAN_FLAGS = new Set(["isolated", "worktree"]);
 
 /** Split on whitespace, honouring single and double quotes. */
 function tokenize(input: string): string[] {
@@ -273,8 +291,36 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		for (const outcome of result.outcomes) {
 			emit(ctx, formatOutcome(outcome), outcome.status === "aborted" ? "warning" : "info");
 		}
-		if (!result.verifiedGone) emit(ctx, "WARNING: some descendants survived the fence.", "error");
+		if (result.containment === "leaked") emit(ctx, "WARNING: some descendants survived the fence.", "error");
+		if (result.containment === "unproven") {
+			emit(ctx, "Containment unproven: this platform exposes no process table, so absence could not be verified.", "warning");
+		}
 		if (result.unknown.length > 0) emit(ctx, `Unknown runs: ${result.unknown.join(", ")}`, "error");
+	};
+
+	/** /delegate send <id|prefix> <text>: hand a running child one message. */
+	const sendTarget = async (ctx: ExtensionCommandContext, raw: string) => {
+		const registry = options.registryFor(ctx);
+		const [target = "", ...rest] = raw.split(/\s+/u);
+		const text = rest.join(" ").trim();
+		if (!target || !text) {
+			emit(ctx, "Usage: /delegate send <id|prefix> <text>", "error");
+			return;
+		}
+		const runId = resolveId(registry, target);
+		if (!runId) {
+			emit(ctx, `No matching run: ${target}`, "error");
+			return;
+		}
+		const result = registry.send(runId, text);
+		pane(ctx);
+		emit(
+			ctx,
+			result.ok
+				? `Sent to ${runId}. The child reads it at its next turn start.`
+				: `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
+			result.ok ? "info" : "error",
+		);
 	};
 
 	/** /delegate <goal> [options]: parse, bound, admit, then report. */
@@ -294,9 +340,15 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 
 		let maxTurns: number;
 		let timeoutMinutes: number;
+		let maxCostUsd: number;
 		let scope: "session" | "workspace";
 		let isolated: boolean;
+		let worktree: boolean;
 		try {
+			maxCostUsd = parsed.flags.cost === undefined
+				? (options.defaults.maxCostUsd ?? 0)
+				: boundedNumber(parsed.flags.cost, 0, "cost", { min: 0, max: 10_000 });
+			worktree = booleanFlag(parsed.flags.worktree, false, "worktree");
 			maxTurns = boundedNumber(parsed.flags.turns, options.defaults.maxTurns, "turns", {
 				min: 1,
 				max: MAX_MAX_TURNS,
@@ -325,13 +377,17 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			goal: parsed.goal,
 			doneWhen: parsed.flags.done,
 			context: parsed.flags.context,
+			verify: parsed.flags.verify ? { command: parsed.flags.verify } : undefined,
 			maxTurns,
 			timeoutMinutes,
+			maxCostUsd,
 			model: parsed.flags.model,
 			tools: parsed.flags.tools,
 			cwd: runCwd,
 			scope,
 			isolated,
+			worktree,
+			resumeFrom: parsed.flags.resume,
 			onProgress: () => pane(ctx),
 		});
 		pane(ctx);
@@ -340,7 +396,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			[
 				`delegate started · ${handle.runId}`,
 				`Goal: ${shortGoal(parsed.goal, 90)}`,
-				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, scope ${scope}${isolated ? ", isolated" : ""}`,
+				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, scope ${scope}${isolated ? ", isolated" : ""}${worktree ? ", own worktree" : ""}${maxCostUsd > 0 ? `, \$${maxCostUsd} cap` : ""}`,
 				"The result is posted into this session when the child settles.",
 			].join("\n"),
 		);
@@ -363,6 +419,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 				{ value: "list", label: "list", description: "Show delegations in this session" },
 				{ value: "read", label: "read", description: "Describe one run" },
 				{ value: "log", label: "log", description: "Tail the child output of one run" },
+				{ value: "send", label: "send", description: "Send a message to a running run" },
 				{ value: "cancel", label: "cancel", description: "Cancel runs" },
 			];
 			const filtered = items.filter((item) => item.value.startsWith(prefix));
@@ -381,6 +438,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			if (first === "read") return describeTarget(ctx, raw.slice("read".length).trim());
 			if (first === "log") return tailLog(ctx, raw.slice("log".length).trim());
 			if (first === "cancel") return cancelTarget(ctx, raw.slice("cancel".length).trim());
+			if (first === "send") return sendTarget(ctx, raw.slice("send".length).trim());
 			return start(ctx, raw);
 		},
 	});

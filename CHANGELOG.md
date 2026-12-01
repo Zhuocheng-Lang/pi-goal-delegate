@@ -4,101 +4,151 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-01
 
-### Security
+First published release under the package name `pi-goal-delegate`. It replaces
+`goal-handoff`: the primitive did not change, the lifecycle around it did.
 
-- A run id is validated before it is joined to the record root. A value from the
-  model or a command line can no longer name a path outside
-  `PI_DELEGATE_HOME`.
-- Run directories are created `0700` and their records written `0600`. The
-  record holds the goal, the context note, and the child's full output.
-- `PI_DELEGATE_ENV_DROP` names variables that must not reach the child. The
-  environment is still inherited by default, because a provider key in it is how
-  the child authenticates.
+Everything below is part of this release. There is no earlier published version,
+so there is no `[Unreleased]` section to merge forward.
 
 ### Fixed
 
+- **A cancel off Linux no longer reports a tree it never killed as gone.** The
+  process group came from `/proc/<pid>/stat` and the identity from `boot_id`,
+  so on macOS and Windows both were absent, the group list was empty, the fence
+  signalled nothing, and `verifyGone` answered `{ gone: true }` about a child
+  that was still running. Containment is now three-valued — `gone`, `leaked`,
+  `unproven` — and the run's verdict says which one was measured. The group
+  handle comes from `spawn(detached: true)`: the supervisor leads its own process
+  group, so its pid *is* the pgid and needs no procfs. Windows uses
+  `taskkill /T`. A cancel that cannot observe anything now says `unproven`.
+- **Workspace adoption no longer declares a live run lost.** The same missing
+  identity made every non-Linux adoption take the "no provable liveness" branch.
+  An unobservable record is now left alone instead of being marked `lost`: the
+  platform did not prove the run dead, so the record is not called dead.
+- **A blocked run's `needs` is no longer printed as `evidence`.** The child's
+  request was stored in the evidence field, so the parent printed
+  "Evidence: a token" for a run that had proved nothing. `needs` is its own field
+  on the verdict and the outcome, and `formatOutcome` labels it.
+- **`isFailure` covers `no_progress`, `limit` and `unverified`.** Only
+  error/aborted/timeout/lost counted, so `delegate_start` returned
+  `isError: false` for a stalled or exhausted run. An orchestrator branching on
+  `isError` read a turn limit as a delivered delegation. One definition in
+  `contract.ts`, used by the tools, the command, and `delegate_await`.
 - The child's circuit breakers are no longer reset at every turn boundary. One
   identical failing call per turn is the usual shape of a stuck goal loop, and it
   was exempt from both the consecutive-error rule and the repeated-call rule.
 - A repeated call is compared on canonicalised input, so the same call with its
   keys in a different order is the same call.
 - A settle is delivered to the session that started the run. While another
-  session is active it waits there and is reported when that session comes back,
-  instead of waking the wrong conversation.
-- Adoption records the new owner, so a second session opened in the same
-  directory does not adopt the same run a second time.
-- A run is registered with its registry at admission, so it appears in the
-  footer and can be cancelled while the bounded inline wait is still open.
+  session is active it waits there and is reported when that session comes back.
+- A run is registered with its registry at admission, so it appears in the footer
+  and can be cancelled while the bounded inline wait is still open.
 - The inline wait clears its timer when the run settles first, and the watcher no
   longer runs overlapping polls on a large log.
-- A supervisor that dies without sealing its exit record is caught even where
-  procfs is unavailable, and the identity wait is skipped there instead of paid
-  for.
 - `delegate_cancel` honours `graceMs`. The ladder always ran its default three
   seconds, so a caller asking for an immediate fence waited anyway.
 - The status footer counts concurrent runs. It returned the first run for any
   number of live runs, which made the `N running` branch unreachable.
-
-### Changed
-
-- `delegate_await` waits on the settle itself instead of polling every 100ms.
-- `/delegate log` reads the last 64 KiB of the child log rather than the whole
-  file.
-- The supervisor's fd 3 carries no in-band protocol: EOF is the owner's death,
-  and the unused `release` line is gone.
-
-### Added
-
-- Tests for the paths that had none: the supervisor's owner watch, live
-  workspace re-adoption, both wall-clock deadlines, a supervisor killed from
-  outside, a child that exits without a verdict, the child-side recursion guard,
-  every `delegate_await` mode, and the `/delegate` TUI and print paths.
-- `tests/support.mjs`: temporary directories that are removed, an environment
-  restored after every test, and condition-based waits in place of fixed sleeps.
-  `pnpm test` runs the files in parallel again, in about a quarter of the time.
-- `tsconfig.tests.json` type-checks the suites, so a test that calls an API with
-  a field that no longer exists fails `pnpm run typecheck`.
-
-## [0.1.0] - 2026-11-25
-
-First release under the package name `pi-goal-delegate`. It replaces
-`goal-handoff`: the primitive did not change, the lifecycle around it did.
-
-### Added
-
-- `delegate_start`, `delegate_await`, and `delegate_cancel` tools, plus the
-  `/delegate` command.
-- A detached supervisor that owns the child output, so a run survives `/reload`
-  and a `workspace` run survives Pi itself.
-- Claims, coalesced completion messages, and a completion that never arrives
-  twice.
-- A cancellation ladder with a verified process-tree fence: tag, descendant walk,
-  and owned process group, each pid re-read before it is signalled.
-- Retention for run records, bounded by age and count
-  (`PI_DELEGATE_RETENTION_DAYS`, `PI_DELEGATE_MAX_RUNS`).
-- A `delegate` skill for choosing goals, writing `doneWhen`, fanning out through
-  codemode, and reading outcomes.
-- Static type checking (`tsconfig.json`, `pnpm run typecheck`) and a test suite
-  covering the command, the worker circuit breakers, retention, session
-  isolation, and the supervisor's exit.
-
-### Fixed
-
-- Workspace adoption is directory-scoped. A session started in another project
-  no longer claims delegations that belong to it.
+- Workspace adoption is directory-scoped. A session started in another project no
+  longer claims delegations that belong to it.
 - The in-process registry is keyed by session. A session switch no longer carries
   another session's handles, claims, or completion messages.
 - The supervisor exits with a status code instead of signalling `SIGKILL` to
-  itself, and a capped stream is recorded per stream rather than last-writer-wins.
-- The child's no-progress rule now ends the run after two identical idle turns,
-  as documented, instead of three.
+  itself.
+- The child's no-progress rule ends the run after two identical idle turns, as
+  documented, instead of three.
 - `/delegate` matches the tools: prefix resolution for `cancel`, an `--isolated`
   flag, `--cwd` resolved against the session directory, and the same
   `maxTurns`/`timeoutMinutes` limits as the tool schema.
 - The end-to-end suite resolves Pi's host packages from the project's own
   dependencies before falling back to a managed runtime, so a clean clone runs
   with no configuration.
+
+### Added
+
+- **Verified completion.** `delegate_start({ verify })` names a command the parent
+  runs after the child reports complete. The outcome carries
+  `verified: true | false | "not-run"` and the command's output, and a failed
+  check downgrades the status to `unverified`. Until this existed, "evidence" was
+  a string the child wrote about itself and nothing executed it.
+- **An admission gate.** `PI_DELEGATE_MAX_LIVE` (default 4, maximum 32) caps
+  concurrent delegations per session, enforced in `registry.start()` and reported
+  with the live runs named. `runningCount` existed and was never consulted, so a
+  `Promise.all` could start fifty children at once.
+- **A spend cap.** `maxCostUsd` / `PI_DELEGATE_MAX_COST_USD` bounds cumulative
+  cost from provider usage. Off by default; a run that crosses it ends as `limit`.
+- **Steering.** `delegate_send(runId, text)` and `/delegate send` append to
+  `inbox.jsonl` in the run directory; the worker reads it at `turn_start` and
+  prepends it to the next goal turn. It works across `/reload` and across
+  processes, because there is no pipe in either direction.
+- **Resume.** `delegate_start({ resumeFrom })` resolves a previous run's session
+  file and passes `pi --session`, so a second delegation continues the first one's
+  context instead of starting cold.
+- **Worktrees.** `delegate_start({ worktree: true })` runs `git worktree add` and
+  starts the child in its own checkout on branch `delegate/<runId>`. Parallel
+  children can no longer overwrite each other's files. The checkout is kept by
+  default (`PI_DELEGATE_KEEP_WORKTREES=0` opts into cleanup of a clean tree) and
+  is recorded in the outcome.
+- **`delegate_list`**, the model-facing view of the registry: status, turns, cost,
+  verification and resume handle per run. It claims nothing, unlike `delegate_await`.
+- **An atomic adoption claim.** `owner.lock` is created with `O_EXCL`. Reading the
+  owner from `meta.json` and writing a new one was not a claim: two sessions
+  starting together both read "no live owner" and both took the run. A claim whose
+  holder is provably dead is taken over.
+- **A total byte cap on retention.** `PI_DELEGATE_MAX_BYTES` (default 512 MiB).
+  Age and count never bounded size: 32 MiB of stdout and 32 MiB of stderr per run
+  times a hundred kept runs was 6.4 GB of unconfigured headroom.
+- Tests for every one of the above: `tests/containment.test.mjs` (portable,
+  including a real cancel that must prove the tree gone) and
+  `tests/gates.test.mjs` (admission, cost, verification, the claim, steering,
+  worktrees, record reads). 155 tests in total, from 131.
+- A macOS CI job that runs the containment and gate suites where `/proc` does not
+  exist, which is the platform the old cancel lied on.
+- A `delegate` skill for choosing goals, writing `doneWhen` and `verify`,
+  fanning out through codemode, steering a run, and reading outcomes.
+- Static type checking (`tsconfig.json`, `pnpm run typecheck`) and a test suite
+  covering the command, the worker circuit breakers, retention, session
+  isolation, and the supervisor's exit.
+
+### Changed
+
+- **One record per process fact.** The supervisor used to write `pid.json`,
+  `exit.json` and `log-cap.json`, three files describing the same process that a
+  reader had to merge. It now writes one `state.json`, sealed atomically. The child
+  command line moved from `argv.json` into `spec.json`. Records written by a
+  previous version are still read through a documented fallback.
+- **`readJson` returns a typed result.** It returned `undefined` for every failure,
+  so "the child has not written its verdict yet" and "the verdict is corrupt" were
+  the same answer. Failures are `missing`, `unreadable`, `malformed`, or `version`.
+- **An unknown record `version` is rejected.** `version: 1` was written into every
+  record and never read back, so a future format would have been interpreted as
+  this one. Every reader now refuses a version it does not implement, and the
+  worker refuses a spec it does not implement before it starts counting turns.
+- **Write failures are reported, not swallowed.** `writeJsonAtomic` returned
+  `void` and discarded the error. It now returns a result and reports the first
+  failure per process on stderr, a spec that cannot be written fails the start, and
+  a status field that cannot be updated does not fail the settle that produced it.
+- **Budget and circuit-breaker logic is shared.** The turn, deadline and cost rules
+  and the three breakers live in `contract.ts` as pure functions over one state
+  record. The parent's copy of the budget is explicitly a runaway net with a
+  two-turn grace, never a second, tighter budget.
+- `delegate_await` waits on the settle itself instead of polling every 100ms.
+- `/delegate log` reads the last 64 KiB of the child log rather than the whole file.
+- README: an install section (`pi install npm:pi-goal-delegate`,
+  `pi -e npm:pi-goal-delegate`), and `PI_SUBAGENT_PARENT_SESSION` documented as a
+  declared dependency on `@gotgenes/pi-permission-system`'s convention rather
+  than an undocumented coupling.
+
+### Security
+
+- A run id is validated before it is joined to the record root. A value from the
+  model or a command line can no longer name a path outside `PI_DELEGATE_HOME`.
+- Run directories are created `0700` and their records written `0600`. The record
+  holds the goal, the context note, and the child's full output.
+- `PI_DELEGATE_ENV_DROP` names variables that must not reach the child. The
+  environment is still inherited by default, because a provider key in it is how
+  the child authenticates.
 
 [0.1.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/releases/tag/v0.1.0

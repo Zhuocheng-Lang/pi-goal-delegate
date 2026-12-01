@@ -42,7 +42,9 @@ let nextTag = 0;
 function startSupervisor(t, argv, options = {}) {
 	const { watch = false, capBytes = 4096 } = options;
 	const dir = tempDir(t, "delegate-supervisor");
-	writeFileSync(join(dir, "argv.json"), JSON.stringify(argv));
+	// The supervisor reads the child command out of the spec, which is the same
+	// record the parent wrote at admission.
+	writeFileSync(join(dir, "spec.json"), JSON.stringify({ version: 1, runId: "dl_supervisor_00", goal: "g", child: argv }));
 	const tag = "dl_supervisor_" + process.pid + "_" + (nextTag += 1);
 	reapTagged(t, tag);
 	const child = spawn(process.execPath, [SUPERVISOR_PATH, dir, String(capBytes), watch ? "1" : "0", tmpdir()], {
@@ -69,12 +71,15 @@ function startSupervisor(t, argv, options = {}) {
 		tag,
 		owner: /** @type {import("node:stream").Writable} */ (child.stdio[3]),
 		exited,
-		exitRecord() {
+		state() {
 			try {
-				return JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
+				return JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
 			} catch {
 				return undefined;
 			}
+		},
+		exitRecord() {
+			return this.state()?.exit;
 		},
 	};
 }
@@ -118,7 +123,7 @@ test("supervisor: a command that cannot start is recorded and reported", async (
 	assert.match(String(run.exitRecord()?.error), /ENOENT|not found/i);
 });
 
-test("supervisor: a missing argv record is recorded and reported", async (t) => {
+test("supervisor: a missing spec is recorded and reported", async (t) => {
 	const dir = tempDir(t, "delegate-supervisor-bad");
 	const child = spawn(process.execPath, [SUPERVISOR_PATH, dir, "4096", "0", tmpdir()], {
 		stdio: ["ignore", "ignore", "ignore", "pipe"],
@@ -126,8 +131,23 @@ test("supervisor: a missing argv record is recorded and reported", async (t) => 
 	const [code, signal] = await once(child, "close");
 	assert.equal(signal, null);
 	assert.equal(code, 1);
-	const exit = JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"));
-	assert.match(String(exit.error), /cannot read argv\.json/);
+	const state = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+	assert.match(String(state.exit.error), /cannot read the child command/);
+});
+
+test("supervisor: one record answers liveness and exit", async (t) => {
+	const run = startSupervisor(t, { command: process.execPath, args: ["-e", "process.exit(0)"] });
+	await run.exited;
+	const state = run.state();
+	assert.equal(state.version, 1, "the record carries the format version it was written in");
+	assert.equal(state.supervisor.pid, run.child.pid, "the supervisor names itself");
+	assert.equal(typeof state.sealedAt, "number", "the record says when it was sealed");
+	assert.equal(state.exit.exitCode, 0);
+	// The three files it replaced are gone, not written alongside it: two writers
+	// of the same fact is how they disagree.
+	for (const legacy of ["exit.json", "pid.json", "log-cap.json"]) {
+		assert.throws(() => readFileSync(join(run.dir, legacy)), /ENOENT/, legacy + " is not written any more");
+	}
 });
 
 test("supervisor: the log cap stops writing but keeps draining", async (t) => {
@@ -138,9 +158,10 @@ test("supervisor: the log cap stops writing but keeps draining", async (t) => {
 	assert.equal(run.exitRecord().exitCode, 0);
 	assert.equal(readFileSync(join(run.dir, "child.jsonl")).length, 1024, "the log stops at the cap");
 	assert.equal(readFileSync(join(run.dir, "child.log")).length, 1024, "the other stream is capped on its own account");
-	const cap = JSON.parse(readFileSync(join(run.dir, "log-cap.json"), "utf8"));
-	assert.deepEqual(cap.streams.sort(), ["stderr", "stdout"], "both capped streams are named");
-	assert.equal(cap.capBytes, 1024);
+	const state = run.state();
+	assert.deepEqual([...state.capped].sort(), ["stderr", "stdout"], "both capped streams are named in the one record");
+	assert.equal(state.capBytes, 1024);
+	assert.equal(typeof state.capReachedAt, "number");
 });
 
 test("supervisor: losing the owner takes the whole tree down", { skip: process.platform !== "linux" }, async (t) => {

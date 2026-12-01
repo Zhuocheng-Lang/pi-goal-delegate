@@ -77,7 +77,7 @@ test("guard: a delegated child registers no second delegation layer", async (t) 
 	assert.deepEqual(pi.seen.handlers, [], "and no session hooks");
 });
 
-test("guard: a parent registers the three tools, the command, and its hooks", async (t) => {
+test("guard: a parent registers the five tools, the command, and its hooks", async (t) => {
 	delegateEnv(t, { name: "guard-parent" });
 	t.after(() => resetRegistries());
 	const pi = stubPi();
@@ -85,6 +85,8 @@ test("guard: a parent registers the three tools, the command, and its hooks", as
 	assert.deepEqual(pi.seen.tools.map((tool) => tool.name).sort(), [
 		"delegate_await",
 		"delegate_cancel",
+		"delegate_list",
+		"delegate_send",
 		"delegate_start",
 	]);
 	assert.deepEqual(pi.seen.commands, ["delegate"]);

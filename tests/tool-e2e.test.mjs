@@ -156,11 +156,11 @@ async function startRun(harness, goal, options = {}) {
 	return started.structuredContent.runId;
 }
 
-test("the three tools and the command are registered", { timeout: 60_000 }, async (t) => {
+test("the five tools and the command are registered", { timeout: 60_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
 		const names = harness.toolNames().filter((name) => name.startsWith("delegate_"));
-		assert.deepEqual(names.sort(), ["delegate_await", "delegate_cancel", "delegate_start"]);
+		assert.deepEqual(names.sort(), ["delegate_await", "delegate_cancel", "delegate_list", "delegate_send", "delegate_start"]);
 		const start = harness.definition("delegate_start");
 		assert.equal(start.parameters.required?.includes("goal"), true);
 		assert.ok(start.parameters.properties.maxTurns, "maxTurns is declared");
@@ -329,7 +329,7 @@ test("delegate_cancel stops a run and verifies the tree", { timeout: 90_000 }, a
 		const runId = await startRun(harness, "fixture nap goal", { maxTurns: 4 });
 		await waitFor(() => napPids(runId).length > 0, { label: "the child's grandchild to start" });
 		const cancelled = await harness.callTool("delegate_cancel", { runIds: runId, graceMs: 0 });
-		assert.equal(cancelled.structuredContent.verifiedGone, true);
+		assert.equal(cancelled.structuredContent.containment, "gone", "the fence proved absence");
 		assert.equal(cancelled.structuredContent.outcomes[0].status, "aborted");
 		assert.deepEqual(napPids(runId), [], "no grandchild survived");
 	} finally {
@@ -346,7 +346,7 @@ test("delegate_cancel all stops every live run", { timeout: 90_000 }, async (t) 
 		await waitFor(() => napPids(first).length > 0 && napPids(second).length > 0, { label: "both children" });
 
 		const cancelled = await harness.callTool("delegate_cancel", { runIds: "all", graceMs: 0 });
-		assert.equal(cancelled.structuredContent.verifiedGone, true);
+		assert.equal(cancelled.structuredContent.containment, "gone");
 		assert.deepEqual(
 			cancelled.structuredContent.outcomes.map((outcome) => outcome.status),
 			["aborted", "aborted"],
@@ -377,7 +377,7 @@ test("/reload hands live runs to the new activation", { timeout: 90_000 }, async
 		harness.refresh();
 		assert.deepEqual(
 			harness.toolNames().filter((name) => name.startsWith("delegate_")).sort(),
-			["delegate_await", "delegate_cancel", "delegate_start"],
+			["delegate_await", "delegate_cancel", "delegate_list", "delegate_send", "delegate_start"],
 		);
 		const snapshot = await harness.callTool("delegate_await", { runIds: runId, waitMs: 0 });
 		assert.equal(snapshot.structuredContent.stillRunning.length, 1, "the run survived the reload");

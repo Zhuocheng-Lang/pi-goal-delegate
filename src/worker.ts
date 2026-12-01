@@ -6,6 +6,10 @@
  * status file: the parent reads the child's JSON event stream for live progress,
  * and this file for the answer.
  *
+ * Two channels exist between the parent and the child, and neither is a pipe:
+ * the spec on disk is the goal, and the run's inbox file is the parent's only
+ * way to say something after the run started.
+ *
  * Not discovered as an extension: Pi discovers extensions/<name>/index.ts and
  * extensions/*.ts, not extensions/<name>/worker.ts.
  */
@@ -15,11 +19,21 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	addUsage,
+	budgetStatus,
+	budgetSummary,
 	buildContinuation,
+	childBudgetVerdict,
+	emptyBreaker,
 	emptyUsage,
 	FOREIGN_GOAL_TOOLS,
+	noteIdleTurn,
+	noteToolCall,
+	noteToolResult,
 	PROTOCOL_TOOLS,
+	RECORD_VERSION,
 	SPEC_ENV,
+	type BreakerState,
+	type BudgetLimits,
 	type RunSpec,
 	type RunStatus,
 	type Usage,
@@ -30,17 +44,63 @@ interface Terminal {
 	status: RunStatus;
 	summary: string;
 	evidence?: string;
+	/** What the parent must provide. Only a blocked verdict carries one. */
+	needs?: string;
+}
+
+/** One steering message the parent wrote into this run's inbox. */
+interface InboxMessage {
+	text?: unknown;
+	at?: unknown;
 }
 
 function readSpec(): RunSpec | undefined {
 	const path = process.env[SPEC_ENV];
 	if (!path) return undefined;
 	try {
-		return JSON.parse(readFileSync(path, "utf8")) as RunSpec;
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: unknown };
+		// A spec this worker does not implement is refused rather than guessed at:
+		// the budget fields are the difference between bounded and unbounded work.
+		if (typeof parsed === "object" && parsed !== null && parsed.version !== undefined && parsed.version !== RECORD_VERSION) {
+			process.stderr.write(`[delegate worker] unsupported spec version: ${String(parsed.version)}\n`);
+			return undefined;
+		}
+		return parsed as RunSpec;
 	} catch (error) {
 		process.stderr.write(`[delegate worker] cannot read spec: ${String(error)}\n`);
 		return undefined;
 	}
+}
+
+/**
+ * Read the messages the parent has written into this run's inbox.
+ *
+ * There is no pipe from the parent to the child, and after a /reload there is no
+ * live parent process at all. A file the parent appends to is the one channel
+ * that survives both; a consumed-line counter makes it an incremental read
+ * rather than a re-read.
+ */
+function readInbox(path: string | undefined, consumed: { count: number }): string[] {
+	if (!path) return [];
+	let lines: string[];
+	try {
+		lines = readFileSync(path, "utf8").split("\n");
+	} catch {
+		return [];
+	}
+	const complete = lines.filter((line) => line.trim());
+	const fresh = complete.slice(consumed.count);
+	consumed.count = complete.length;
+	const messages: string[] = [];
+	for (const line of fresh) {
+		try {
+			const parsed = JSON.parse(line) as InboxMessage;
+			if (typeof parsed.text === "string" && parsed.text.trim()) messages.push(parsed.text.trim());
+		} catch {
+			// a torn line is a lost message, not a failed run
+		}
+	}
+	return messages;
 }
 
 function assistantTextOf(messages: unknown[]): string {
@@ -132,12 +192,26 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	let sessionFile: string | undefined;
 	let resultWritten = false;
 
-	let lastSignature = "";
-	let repeatCount = 0;
+	/**
+	 * The circuit breakers. They live in contract.ts because the parent reads the
+	 * same rules from the child's event stream, and two copies of a threshold is
+	 * two answers to "was this run stuck".
+	 */
+	const breaker: BreakerState = emptyBreaker();
 	let toolCallsThisTurn = 0;
-	let consecutiveErrors = 0;
-	let noProgressTurns = 0;
-	let previousTurnText = "";
+
+	/** Steering messages the parent wrote, and how many lines were already read. */
+	const inboxPath = spec.inboxPath;
+	const inboxSeen = { count: 0 };
+	let pendingSteering: string[] = [];
+
+	const limits = (): BudgetLimits => ({
+		maxTurns: spec.maxTurns,
+		deadline: spec.deadline,
+		maxCostUsd: spec.maxCostUsd ?? 0,
+	});
+	const observed = () => ({ turns, cost: usage.cost, now: Date.now() });
+	const budgetText = (verdict: "limit" | "timeout" | "cost") => budgetSummary(verdict, limits(), observed());
 
 	function writeResult(): void {
 		if (resultWritten) return;
@@ -148,6 +222,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			status: terminal?.status ?? "stopped",
 			summary: (terminal?.summary ?? lastAssistantText).slice(-4000),
 			evidence: terminal?.evidence,
+			needs: terminal?.needs,
 			turns,
 			maxTurns: spec.maxTurns,
 			toolCalls,
@@ -168,12 +243,12 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		}
 	}
 
-	function finish(status: RunStatus, summary: string, evidence?: string): void {
+	function finish(status: RunStatus, summary: string, extra?: { evidence?: string; needs?: string }): void {
 		if (terminal) {
 			writeResult();
 			return;
 		}
-		terminal = { status, summary, evidence };
+		terminal = { status, summary, evidence: extra?.evidence, needs: extra?.needs };
 		writeResult();
 	}
 
@@ -199,7 +274,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_toolCallId, params) {
-			finish("complete", params.summary, params.evidence);
+			finish("complete", params.summary, { evidence: params.evidence });
 			return {
 				content: [{ type: "text" as const, text: "Goal recorded as complete. Stop working now; the parent receives your summary and evidence." }],
 				details: {},
@@ -220,7 +295,10 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_toolCallId, params) {
-			finish("blocked", params.reason, params.needs);
+			// A blocked run has no evidence: it has a request. Storing the request in
+			// the evidence field made the parent print "Evidence: a token" for a run
+			// that had proved nothing at all.
+			finish("blocked", params.reason, { needs: params.needs });
 			return {
 				content: [{ type: "text" as const, text: "Blocked state recorded. Stop working now; the parent receives the reason." }],
 				details: {},
@@ -253,19 +331,22 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// agent_settled never bounds the loop it exists to bound.
 	pi.on("turn_start", (_event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		// Steering is read here, at the boundary between turns: a message that
+		// arrives mid-turn must not be lost, and it must not be injected into a
+		// request that is already in flight.
+		for (const message of readInbox(inboxPath, inboxSeen)) pendingSteering.push(message);
 		if (terminal) return;
-		if (turns >= spec.maxTurns) {
-			finish("limit", lastAssistantText || "Turn limit reached before the goal was complete.");
+		const verdict = childBudgetVerdict(limits(), observed());
+		if (verdict !== "ok") {
+			finish(budgetStatus(verdict), lastAssistantText || budgetText(verdict as "limit" | "timeout" | "cost"));
 			stopRun();
 			return;
 		}
 		turns += 1;
-		// Only the per-turn counter resets here. The consecutive-error and
-		// repeated-call counters survive a turn boundary on purpose: the usual way
-		// a goal loop gets stuck is one identical failing call per turn, and a
-		// reset at every turn_start would exempt exactly that case. They are
-		// cleared where the condition is actually broken: a successful tool result
-		// clears the error count, and a different call restarts the repeat count.
+		// Only the per-turn counter resets here. The breaker state survives a turn
+		// boundary on purpose: the usual way a goal loop gets stuck is one
+		// identical failing call per turn, and a reset at every turn_start would
+		// exempt exactly that case.
 		toolCallsThisTurn = 0;
 	});
 
@@ -278,8 +359,9 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	pi.on("turn_end", (_event, ctx) => {
 		ctxAbort = () => ctx.abort();
 		if (terminal) return;
-		if (Date.now() >= spec.deadline) {
-			finish("timeout", lastAssistantText || "Time limit reached before the goal was complete.");
+		const verdict = childBudgetVerdict(limits(), observed());
+		if (verdict !== "ok") {
+			finish(budgetStatus(verdict), lastAssistantText || budgetText(verdict as "limit" | "timeout" | "cost"));
 			stopRun();
 		}
 	});
@@ -287,10 +369,10 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// A child that keeps failing the same way is stuck, not exploring.
 	pi.on("tool_result", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
-		consecutiveErrors = (event as { isError?: boolean }).isError === true ? consecutiveErrors + 1 : 0;
-		if (consecutiveErrors < 8 || terminal) return;
+		const verdict = noteToolResult(breaker, (event as { isError?: boolean }).isError === true);
+		if (verdict.kind !== "stop" || terminal) return;
 		const toolName = (event as { toolName?: string }).toolName;
-		finish("no_progress", `No progress: ${consecutiveErrors} consecutive tool calls failed. Last tool: ${toolName ?? "?"}.`);
+		finish(verdict.status, `${verdict.reason} Last tool: ${toolName ?? "?"}.`);
 		stopRun();
 	});
 
@@ -302,23 +384,14 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		const signature = callSignature(call.toolName, call.input);
 		toolCalls += 1;
 		toolCallsThisTurn += 1;
-		if (signature === lastSignature) repeatCount += 1;
-		else {
-			lastSignature = signature;
-			repeatCount = 1;
-		}
+		const verdict = noteToolCall(breaker, signature, call.toolName ?? "");
 		if (terminal) return { block: true, reason: "The delegation has already ended." };
-		if (repeatCount >= 6) {
-			finish("no_progress", `No progress: the child repeated the same ${call.toolName ?? "tool"} call ${repeatCount} times.`);
+		if (verdict.kind === "stop") {
+			finish(verdict.status, verdict.reason);
 			stopRun();
 			return { block: true, reason: "Repeated identical call. The delegation is recorded as no_progress." };
 		}
-		if (repeatCount >= 3) {
-			return {
-				block: true,
-				reason: "You already ran this exact call and it returned the same result. Change approach, or call delegate_blocked(reason, needs).",
-			};
-		}
+		if (verdict.kind === "warn") return { block: true, reason: verdict.reason };
 		return undefined;
 	});
 
@@ -346,25 +419,21 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		// Two identical answers with no tool call in between are a loop, not
 		// progress. The first idle turn arms the counter, so the second one ends
 		// the run; a changed answer disarms it.
-		const idleTurn = Boolean(lastAssistantText) && toolCallsThisTurn === 0;
-		if (!idleTurn) noProgressTurns = 0;
-		else noProgressTurns = lastAssistantText === previousTurnText ? noProgressTurns + 1 : 1;
-		previousTurnText = lastAssistantText;
-		if (noProgressTurns >= 2) {
-			finish("no_progress", "No progress: two consecutive turns produced the same answer without any tool calls.");
+		const idle = noteIdleTurn(breaker, lastAssistantText, toolCallsThisTurn);
+		if (idle.kind === "stop") {
+			finish(idle.status, idle.reason);
 			return;
 		}
-		if (turns >= spec.maxTurns) {
-			finish("limit", lastAssistantText || "Turn limit reached before the goal was complete.");
-			return;
-		}
-		if (Date.now() >= spec.deadline) {
-			finish("timeout", lastAssistantText || "Time limit reached before the goal was complete.");
+		const verdict = childBudgetVerdict(limits(), observed());
+		if (verdict !== "ok") {
+			finish(budgetStatus(verdict), lastAssistantText || budgetText(verdict as "limit" | "timeout" | "cost"));
 			return;
 		}
 		// One more run of the goal loop, not a new goal: the child keeps its context.
+		const steering = pendingSteering;
+		pendingSteering = [];
 		try {
-			pi.sendUserMessage(buildContinuation(spec, turns + 1), { deliverAs: "followUp" });
+			pi.sendUserMessage(buildContinuation(spec, turns + 1, steering), { deliverAs: "followUp" });
 		} catch (error) {
 			finish("error", `Could not queue the next goal turn: ${String(error)}`);
 		}

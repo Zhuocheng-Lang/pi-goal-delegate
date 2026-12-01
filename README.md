@@ -7,6 +7,23 @@ handle in about a second, and is woken by a completion message.
 This extension replaces `goal-handoff`. The primitive did not change. The
 lifecycle around it did, and the names now say what the thing is.
 
+## Install
+
+```bash
+pi install npm:pi-goal-delegate      # keep it: the extension and the skill
+pi -e npm:pi-goal-delegate           # try it for one session, install nothing
+```
+
+`package.json` declares `pi.extensions` and `pi.skills`, so both arrive with the
+package. To work on it directly, add the checkout instead:
+
+```bash
+pi -e /path/to/pi-goal-delegate/src/index.ts
+```
+
+Nothing else is required. The extension has no runtime dependency of its own: it
+starts another `pi` process with the same binary that is running it.
+
 ## Where this sits
 
 | Layer | Owns | Does not own |
@@ -34,15 +51,17 @@ return handles.map((h) => h.runId);
 src/
   index.ts        tool and command registration (the file Pi discovers)
   command.ts      /delegate, the human front end for the same registry
-  registry.ts     handles, claims, coalesced completion, /reload handoff
+  registry.ts     handles, claims, admission gate, coalesced completion, /reload handoff
   run.ts          admission, live tail, cancellation ladder, sealed outcome
-  spawn.ts        run directory layout, child argv, detached supervisor spawn
-  supervisor.mjs  detached owner of the child output and exit record
-  identity.ts     procfs identity, process-tree fence, verified absence
+  spawn.ts        run directory layout, child argv, detached supervisor spawn, typed reads
+  supervisor.mjs  detached owner of the child output and of state.json
+  identity.ts     procfs identity, process-tree fence, containment verdict
   events.ts       the child JSON event stream: turns, usage, last text
   worker.ts       child-side goal loop (loaded into the child with -e)
-  contract.ts     statuses, budgets, prompt text shared by both sides
-  retention.ts    reclaim run records by age and count
+  contract.ts     statuses, budgets, breakers, prompt text shared by both sides
+  verify.ts       the parent's own check on a completion claim
+  worktree.ts     a checkout of its own for a child that asks for one
+  retention.ts    reclaim run records by age, count and bytes
 skills/
   delegate/       the skill that teaches the workflow to an agent
 tests/            node --test suites, plus the fake child and worker host
@@ -63,14 +82,33 @@ returns.
 | `goal` | required | The objective, self-contained. |
 | `doneWhen` | child decides | Verifiable completion criteria. Prefer "a command exits 0", not "it works". |
 | `context` | none | Only facts the child cannot discover: decisions, paths, constraints. Capped at 4000 characters. |
+| `verify` | none | A command the parent runs after the child reports `complete`. Exit 0 is the proof; anything else reports `unverified` (see [Verification](#verification)). |
 | `maxTurns` | 150 | Model turns. One turn is one assistant response plus its tool calls. |
 | `timeoutMinutes` | 60 | Wall-clock cap. The child enforces it too, so a workspace run is still bounded after Pi dies. |
+| `maxCostUsd` | `PI_DELEGATE_MAX_COST_USD` | Cumulative spend cap, from provider usage cost. 0 disables it. |
 | `model` | parent model | `provider/id`, passed to the child explicitly (see [Model](#model)). |
 | `tools` | inherited | Allowlist for the child. The protocol tools, and `codemode` when the parent has it, are always kept. |
 | `cwd` | session cwd | Working directory. |
 | `scope` | `session` | `session` dies with Pi and survives `/reload`; `workspace` outlives Pi and is re-adopted. |
 | `isolated` | `false` | Drop ambient extensions, skills, MCP servers, and context files. |
+| `worktree` | `false` | Give the child its own `git worktree` and branch. Requires git. |
+| `resumeFrom` | none | Continue a previous child: a run id, or a session file path. |
 | `inlineSettleMs` | 1000 | Hold this call open for an immediate settle, so a broken start fails here. Expiry cancels nothing. |
+
+### `delegate_list`
+
+Every run this session knows about, live or settled: status, turns, cost, how the
+completion was verified, and where a resume would point. Listing claims nothing,
+so unlike `delegate_await` it never consumes the completion message.
+`includeSettled: false` shows only what is running.
+
+### `delegate_send`
+
+`delegate_send(runId, text)` hands a running child one message. The parent
+appends it to `inbox.jsonl` in the run directory and the worker reads it at its
+next `turn_start`, so it works across `/reload` and across processes, and it
+never interrupts a request that is already in flight. The child treats it as
+direction for the work it is already doing, not as a new goal.
 
 ### `delegate_await`
 
@@ -85,8 +123,17 @@ hands its settle back to the completion channel.
 ### `delegate_cancel`
 
 Graceful signal, grace period (default 3000ms), process-tree fence, then a check
-that the tree is actually gone. `verifiedGone` is a measurement, not a promise: a
-survivor is reported in `leakedPids`.
+that the tree is actually gone. `containment` is a measurement, not a promise, and
+it has three values:
+
+| `containment` | Meaning |
+|---|---|
+| `gone` | The platform was observed and no process survived. |
+| `leaked` | Some process survived; the pids are in `leakedPids`. |
+| `unproven` | This platform exposes no process table, so absence could not be proven. Report it as unproven, never as gone. |
+
+The three-state verdict exists because the old `verifiedGone: boolean` was `true`
+when nothing was observable: an absence of observation read as proof of absence.
 
 ### Child-side protocol
 
@@ -122,14 +169,45 @@ the hours and risk aborting a healthy child.
 |---|---|---|
 | `starting` | parent | Admitted, no event seen yet. |
 | `running` | parent, from the child stream | Turns are arriving. |
-| `complete` | child | `delegate_complete`. |
-| `blocked` | child | `delegate_blocked`. |
+| `complete` | child | `delegate_complete`, and the `verify` command, if any, exited 0. |
+| `unverified` | parent | The child said complete, and the parent ran `verify` and it failed. |
+| `blocked` | child | `delegate_blocked`. The outcome carries `needs`, not `evidence`. |
 | `no_progress` | child | Circuit breaker: repeated identical call, consecutive failures, or two identical no-tool turns. |
-| `limit` | child | Turn budget reached. Fenced before the next request, not at the idle boundary. |
+| `limit` | child or parent | Turn budget or spend cap reached. The child fences itself before the next request, not at the idle boundary; the parent's copy of the same rule is a runaway net with a two-turn grace. |
 | `timeout` | parent and child | Wall clock. Parent enforces with the ladder; child enforces on its own for `workspace` runs. |
 | `aborted` | parent | `delegate_cancel`. |
 | `error` | parent | Spawn failure, child crash, provider error, or no verdict at all. |
 | `lost` | parent | Adopted workspace record with no exit and no provable liveness. Never reported as complete. |
+
+Only `complete` and `blocked` are delegations that delivered what they were
+given. Everything else is a failure, and `isFailure` in `contract.ts` is the one
+definition the tools, the command, and `isError` on a tool result all share: a
+`no_progress` or `limit` run used to be reported with `isError: false`, so an
+orchestrator branching on `isError` read a stalled child as a finished one.
+
+## Verification
+
+`doneWhen` is prose for the child. `verify` is a command for the parent:
+
+```js
+await tools.delegate_start({
+  goal: "Make the parser stream instead of buffering",
+  verify: "pnpm test --filter parser"
+});
+```
+
+After the child reports `complete`, the parent runs that command in the child's
+own directory and records `verified`:
+
+| `verified` | Meaning |
+|---|---|
+| `true` | The command exited 0. |
+| `false` | It exited non-zero, could not start, or timed out (`PI_DELEGATE_VERIFY_TIMEOUT_MS`, default 120000). The status becomes `unverified`. |
+| `"not-run"` | The run carried no verify command, so the evidence is the child's own account and nothing more. |
+
+The child's summary and evidence survive a contradiction: the parent records that
+its own check failed, not that the child never spoke. Before this existed,
+"evidence" was a string the child wrote about itself and nothing executed it.
 
 ## Budgets, and why the defaults are these numbers
 
@@ -143,7 +221,66 @@ runs; 60 minutes keeps 90% of them.
 
 Circuit breakers, all in the child: the third identical tool call is blocked, the
 sixth ends the run, eight consecutive tool errors end the run, and two
-consecutive turns with the same answer and no tool calls end the run.
+consecutive turns with the same answer and no tool calls end the run. They live in
+`contract.ts` as pure functions over one state record, because the parent reads
+the same rules from the child's event stream and two copies of a threshold is two
+answers to "was this run stuck".
+
+### Admission: how many children at once
+
+One session may keep `PI_DELEGATE_MAX_LIVE` delegations live, four by default,
+thirty-two at most. A `Promise.all` over fifty goals used to start fifty children,
+each with its own process, model stream, and budget; the fifty-first is now
+refused with the live runs named:
+
+```text
+Too many live delegations: 4 of 4 already running.
+  - dl_mx38p4q3_e48a8e01 (2m03s, 41/150 turns)
+Wait for one to settle, cancel one with delegate_cancel, or raise
+PI_DELEGATE_MAX_LIVE (currently 4, maximum 32).
+```
+
+The gate counts live runs, not lifetime runs: cancelling frees a slot
+immediately. A malformed value falls back to the default rather than to
+"unlimited".
+
+### Cost
+
+`maxCostUsd` caps cumulative spend, read from provider usage cost as the run
+streams. The parent checks the same limit the child does, and a run that crosses it
+ends as `limit` with the amount in the summary. It is off by default
+(`PI_DELEGATE_MAX_COST_USD=0`): a cap that kills a healthy run by default is worse
+than no cap.
+
+## Parallel children and worktrees
+
+Two children editing one working tree fight over every file: a build in one
+rewrites what the other is reading, and `git status` in either reports the
+other's work. `worktree: true` gives the child its own checkout:
+
+```js
+await tools.delegate_start({ goal: "...", worktree: true });
+```
+
+The parent runs `git worktree add --no-track -b delegate/<runId>
+<agentDir>/delegate/worktrees/<runId> HEAD` in the session directory and starts
+the child there. The outcome records `worktree: { path, branch, repo }`, so the
+parent can merge from it or open it.
+
+The checkout is **kept by default**: it holds the only copy of the child's work.
+`PI_DELEGATE_KEEP_WORKTREES=0` opts into cleanup, and even then only a clean tree
+is removed. A worktree inside the record root is removed with its record by
+retention. A directory that is not a git repository, or a repository with no
+commit, fails the start with git's own message rather than silently falling back
+to the shared tree.
+
+## Resuming a run
+
+`outcome.sessionFile` is the child's own Pi session. `delegate_start({ resumeFrom:
+runId })` resolves it and passes `--session <path>` to the new child, so a second
+delegation continues the first one's context instead of starting cold. A session
+file path or a session id is accepted as-is; an unknown value is passed through
+rather than guessed at.
 
 ## Model
 
@@ -184,11 +321,19 @@ the rest possible:
 - **Logs drain past the cap.** 32 MiB per stream by default. Past the cap the
   supervisor stops appending and keeps reading, because a reader that stops
   reading turns a logging policy into a hung child.
-- **The fence is the containment guarantee.** Cancellation unions three views:
-  processes tagged `PI_DELEGATE_RUN=<id>`, live descendants of the captured
-  `(boot_id, pid, start)` identity, and live members of the owned process group.
-  Each pid start time is re-read before signalling, so a reused pid is never
-  killed. A process group alone is not containment: `setsid(2)` escapes it.
+- **The fence is the containment guarantee, where a process table exists.**
+  Cancellation unions three views: processes tagged `PI_DELEGATE_RUN=<id>`, live
+  descendants of the captured `(boot_id, pid, start)` identity, and live members
+  of the owned process group. Each pid start time is re-read before signalling, so
+  a reused pid is never killed. A process group alone is not containment:
+  `setsid(2)` escapes it. Off Linux the group is what is left, and it is enough to
+  kill: `spawn(detached: true)` makes the supervisor a session leader, so its pid
+  *is* the process group id and `kill(-pgid)` reaches the whole tree without asking
+  the kernel anything.
+- **The group handle is not a guess.** `pgidFor()` returns the detached
+  supervisor's own pid on POSIX. It used to be read from `/proc/<pid>/stat`, which
+  meant every non-Linux platform had an empty group list, so `killGroup` had
+  nothing to signal and the cancel still reported success.
 
 ## Permission asks
 
@@ -199,6 +344,22 @@ so authority stays with the human instead of failing closed with "no interactive
 UI is available". Without a human to answer, the child reports `blocked`. The
 marker is never overwritten when one is already present, so a chain of
 delegations relays through the middle hop.
+
+This is a declared dependency on another package's environment convention, not on
+its code. It is why a delegated child is not a security boundary of its own:
+
+- **Nothing here reads or writes that extension.** This package sets one
+  environment variable and `@gotgenes/pi-permission-system` reads it. If that
+  package is not installed, the variable is inert and nothing changes.
+- **The convention can move.** If that package changes the variable name, gated
+  calls in the child fall back to whatever that extension does by default
+  (usually "deny, no interactive UI"), and the child reports `blocked`. It does
+  not become silently permissive.
+- **A different permission extension sees nothing.** Another implementation of
+  permission gating will not honour this marker, so an approval ask from a child
+  fails closed there. `isolated: true` is the other answer for a host that cannot
+  answer asks at all: built-in tools only, no ambient extension, skill, MCP
+  server, or AGENTS.md.
 
 `isolated: true` is the other answer for a host that cannot answer asks: the child
 runs with built-in tools only, no ambient extension, skill, MCP server, or
@@ -216,8 +377,10 @@ AGENTS.md.
 ```
 
 Options may appear anywhere, as `--name value` or `--name=value`: `--model`,
-`--turns`, `--minutes`, `--done`, `--context`, `--tools`, `--scope`,
-`--isolated`, `--cwd`. The command accepts what the tool schema accepts:
+`--turns`, `--minutes`, `--cost`, `--done`, `--context`, `--verify`,
+`--tools`, `--scope`, `--isolated`, `--worktree`, `--resume`, `--cwd`.
+`/delegate send <id> <text>` is the steering path, the same as `delegate_send`.
+The command accepts what the tool schema accepts:
 `--turns` is 1-500, `--minutes` is 1-240, and a relative `--cwd` resolves
 against the session directory rather than the process working directory. A bare
 `--` ends option parsing, so a goal may contain its own `--words`.
@@ -231,28 +394,39 @@ else keeps a print-mode process alive for a session-scoped child.
 
 | File | Written by | Meaning |
 |---|---|---|
-| `spec.json` | parent | The exact contract the child received. |
-| `argv.json` | parent | The exact child command line. |
+| `spec.json` | parent | The exact contract the child received, including the child command line. Written once, at admission. |
 | `meta.json` | parent | Scope, status, session directory, supervisor identity, owner identity, containment mode. |
-| `pid.json` | supervisor | Its own pid, pgid, and start time. |
+| `state.json` | supervisor | Pid, process group, cap, exit, sealed-at. The one record of the child process, sealed atomically. |
 | `child.jsonl` | supervisor | The child JSON event stream. Turns, usage, and progress are folded from this. |
 | `child.log` | supervisor | The child stderr. |
-| `exit.json` | supervisor | Exit code, signal, end time. Sealed atomically. |
-| `result.json` | child | The verdict: status, summary, evidence, turns, usage, session file. |
+| `result.json` | child | The verdict: status, summary, evidence or needs, turns, usage, session file. |
 | `outcome.json` | parent | The sealed outcome, readable after the parent is gone. |
-| `log-cap.json` | supervisor | The cap was reached, and which streams reached it. The process was not touched. |
+| `inbox.jsonl` | parent | Steering messages, one JSON line each. The child reads the file at `turn_start`. |
+| `owner.lock` | parent | The adoption claim, created with `O_EXCL`. One owner at a time. |
+
+Each file has exactly one writer. `state.json` replaced `pid.json`, `exit.json` and
+`log-cap.json`, which described the same process in three files that a reader had
+to merge: two writers of one fact is how they disagree. Records written by a
+previous version are still read.
 
 Each run directory is created `0700` and every record inside it is written
 `0600`. The record holds the goal, the context note, and the child's full output
 on a possibly shared machine, so it is private to the user who started it.
 
 Nothing reads a directory after its outcome is sealed, and records are reclaimed
-automatically. Retention is bounded twice: a record older than
-`PI_DELEGATE_RETENTION_DAYS` (default 7) is removed, and once the count passes
-`PI_DELEGATE_MAX_RUNS` (default 100) the oldest surplus is removed. A record is
-never removed while it can still produce a verdict: a run this process follows, a
-record whose supervisor is alive, or one younger than ten minutes. Delete old
-runs whenever you like; the next session prunes the rest.
+automatically. Retention is bounded three times: a record older than
+`PI_DELEGATE_RETENTION_DAYS` (default 7) is removed, once the count passes
+`PI_DELEGATE_MAX_RUNS` (default 100) the oldest surplus is removed, and once the
+total passes `PI_DELEGATE_MAX_BYTES` (default 512 MiB) the oldest records are
+removed until it fits. The byte cap is the one that bounds the worst case:
+32 MiB of stdout and 32 MiB of stderr per run times a hundred kept runs is 6.4 GB
+that no count or age limit ever reached.
+
+A record is never removed while it can still produce a verdict: a run this
+process follows, a record whose supervisor is alive, or one younger than ten
+minutes. Deleting a record also removes a worktree inside the record root, so no
+orphan checkout survives it. Delete old runs whenever you like; the next session
+prunes the rest.
 
 Runs recorded before this rename stay in `~/.pi/agent/goal-handoff/`. Nothing
 reads them, and the old extension is retired to
@@ -265,6 +439,11 @@ reads them, and the old extension is retired to
 | `PI_DELEGATE_HOME` | Run-record root. Default `<agentDir>/delegate`. |
 | `PI_DELEGATE_MAX_RUNS` | Run records kept after pruning. Default 100. |
 | `PI_DELEGATE_RETENTION_DAYS` | Age at which a run record is removed. Default 7; 0 disables the age rule. |
+| `PI_DELEGATE_MAX_BYTES` | Total bytes across every run record. Default 536870912 (512 MiB); 0 disables the size rule. |
+| `PI_DELEGATE_MAX_LIVE` | Concurrent delegations in one session. Default 4, maximum 32. |
+| `PI_DELEGATE_MAX_COST_USD` | Default cumulative spend cap per run, in US dollars. Default 0 (off). |
+| `PI_DELEGATE_VERIFY_TIMEOUT_MS` | Timeout for the `verify` command. Default 120000. |
+| `PI_DELEGATE_KEEP_WORKTREES` | Set to `0` to remove a clean worktree when its run settles. Default: keep. |
 | `PI_DELEGATE_PI_ENTRY` | JavaScript entry for the child, when `process.argv[1]` is not it. |
 | `PI_DELEGATE_PI_COMMAND` | Executable that starts the child, for a launcher that hides its own entry. |
 | `PI_DELEGATE_ENV_DROP` | Comma-separated variable names removed from the child's environment. The child inherits the environment by default, because that is how it authenticates; name what must not travel when the goal covers content you do not control. |
@@ -295,10 +474,17 @@ pnpm run test:coverage
 | `tests/supervisor.test.mjs` | sealed exit records, controlled exit, log cap, the owner watch |
 | `tests/tool-e2e.test.mjs` | the real loader, tool schemas, every `delegate_await` and `delegate_cancel` mode, `/reload` |
 | `tests/guard.test.mjs` | the child-side recursion guard, parameter validation, declared bounds |
+| `tests/containment.test.mjs` | the containment verdict model, signal-0 probing, a real cancel that must prove the tree gone, `isFailure`. Portable: this is the suite the macOS CI job runs. |
+| `tests/gates.test.mjs` | the live-admission gate, the spend cap, verified completion, the adoption claim, steering, worktrees, and typed record reads |
 
 `tests/support.mjs` holds what every suite needs: temporary directories removed
 when the test ends, the `PI_DELEGATE_*` environment restored after each test, and
-`waitFor` in place of fixed sleeps.
+`waitFor` in place of fixed sleeps. 156 tests, no model and no network.
+
+CI runs the whole suite on Linux against Node 22, 24 and 26, and runs
+`tests/containment.test.mjs` plus `tests/gates.test.mjs` on `macos-latest`: those
+are the suites that exercise cancellation and adoption where `/proc` does not
+exist, which is exactly the platform where absence used to be reported as proof.
 
 No suite needs a model or a network. The lifecycle suites spawn the fake child in
 `tests/fixtures/fake-pi.mjs`, which emits a real JSON event stream and seals a
@@ -311,9 +497,19 @@ override first, then from the project's own `node_modules`, then from the newest
 
 ## Limits
 
-- **Linux gets full containment; other platforms get the process group only.**
-  `outcome.containment` says which mode ran. A `setsid(2)` child that also clears
-  its environment and loses its parent is out of reach on any platform.
+- **Containment is platform-dependent, and the verdict says which one ran.**
+  Linux gets full observation: procfs identity, the tag scan, the descendant walk,
+  and the owned process group. macOS and other POSIX platforms get the process
+  group, which the detached supervisor leads, probed with signal 0: cancellation
+  works, and the verdict is `gone` or `leaked` on real evidence. Windows gets
+  `taskkill /T` and no observation, so its verdict is `unproven` — the tree is
+  asked to die and the parent says so instead of claiming proof. A `setsid(2)`
+  child that also clears its environment and loses its parent is out of reach on
+  any platform.
+- **A delegation is not a sandbox.** The child runs with the parent's authority,
+  in the parent's filesystem, with the parent's environment (minus
+  `PI_DELEGATE_ENV_DROP`). `tools` and `isolated` bound the surface, not the
+  permission.`
 - **A session-scoped run cannot outlive the session.** Use `workspace` for that.
   In print mode a session run is cancelled when the process exits, so a print
   caller should await it.

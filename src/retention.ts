@@ -3,31 +3,38 @@
  *
  * Every delegation leaves a directory behind: two capped logs plus a handful of
  * JSON records. Nothing else deletes them, so an agent that delegates for months
- * accumulates gigabytes. Retention is bounded twice, by age and by count, and it
- * is a background chore: it never reports a failure into a run outcome.
+ * accumulates gigabytes. Retention was bounded twice, by age and by count, and
+ * neither bound was a size bound: 32 MiB of stdout and 32 MiB of stderr per run,
+ * times a hundred kept runs, is 6.4 GB of headroom that no configuration
+ * limited. It is now bounded three times, and bytes is the one that answers the
+ * question the others only approximate.
+ *
+ * It is a background chore: it never reports a failure into a run outcome.
  *
  * A record is never removed while it can still produce a verdict:
  * - a run this process still follows (the registry knows it is not terminal),
  * - a record with no exit and no outcome whose supervisor is provably alive,
  * - a record with no exit, no outcome, and no identity: without an identity its
- *   liveness cannot be proven either way, so it is kept rather than guessed at.
- *   This is the non-procfs case, where identity is unavailable by design,
+ *   liveness cannot be proven either way, so it is kept rather than guessed at,
  * - a record inside the minimum age, which is what protects a run that was
  *   admitted a moment ago and has not written its metadata yet.
  */
 
-import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { identityAlive, type ProcessIdentity } from "./identity.ts";
-import { delegateRoot, isRunId, readJson } from "./spawn.ts";
+import { delegateRoot, isRunId, readJson, value } from "./spawn.ts";
 
 const KEEP_ENV = "PI_DELEGATE_MAX_RUNS";
 const AGE_ENV = "PI_DELEGATE_RETENTION_DAYS";
+const BYTES_ENV = "PI_DELEGATE_MAX_BYTES";
 
 /** Keep the hundred most recent records: enough history to read, not enough to grow. */
 export const DEFAULT_KEEP_RUNS = 100;
 /** A week of sealed records answers "what did that delegation do" without hoarding. */
 export const DEFAULT_RETENTION_DAYS = 7;
+/** 512 MiB across every record: roughly eight capped runs' worth of worst case. */
+export const DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
 /** Newer than this is never removed, whatever the count says. */
 export const MIN_AGE_MS = 10 * 60_000;
 
@@ -38,6 +45,8 @@ export interface RetentionPolicy {
 	keepRuns: number;
 	/** Records older than this are removed. 0 disables the age rule. */
 	maxAgeDays: number;
+	/** Total bytes across every record. 0 disables the size rule. */
+	maxBytes: number;
 }
 
 function nonNegativeInt(raw: string | undefined, fallback: number): number {
@@ -52,6 +61,7 @@ export function retentionPolicy(env: NodeJS.ProcessEnv = process.env): Retention
 	return {
 		keepRuns: nonNegativeInt(env[KEEP_ENV], DEFAULT_KEEP_RUNS),
 		maxAgeDays: nonNegativeInt(env[AGE_ENV], DEFAULT_RETENTION_DAYS),
+		maxBytes: nonNegativeInt(env[BYTES_ENV], DEFAULT_MAX_BYTES),
 	};
 }
 
@@ -62,6 +72,8 @@ export interface PruneOptions {
 	keepRuns?: number;
 	/** Overrides `retentionPolicy().maxAgeDays`. */
 	maxAgeDays?: number;
+	/** Overrides `retentionPolicy().maxBytes`. */
+	maxBytes?: number;
 	/** Clock, for tests. */
 	now?: number;
 	/** Runs this process is still following: never removed. */
@@ -77,17 +89,26 @@ export interface PruneResult {
 	kept: number;
 	/** Run ids skipped because they can still produce a verdict. */
 	live: string[];
+	/** Bytes freed by this pass. */
+	bytesFreed: number;
+	/** Bytes held by every record, before this pass. */
+	bytesScanned: number;
 }
 
 interface Candidate {
 	runId: string;
 	dir: string;
 	ageMs: number;
+	bytes: number;
 }
 
 interface MetaShape {
 	startedAt?: number;
 	identity?: ProcessIdentity;
+}
+
+interface OutcomeShape {
+	worktree?: { path?: string };
 }
 
 /** True when the directory is a run record this extension may consider. */
@@ -105,11 +126,41 @@ function isRunRecord(root: string, name: string): { dir: string; mtimeMs: number
 	}
 }
 
+/** Bytes held by every file inside one record. Directories are flat by design. */
+function recordBytes(dir: string): number {
+	let total = 0;
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return 0;
+	}
+	for (const name of names) {
+		try {
+			const stats = lstatSync(join(dir, name));
+			if (stats.isFile()) total += stats.size;
+			else if (stats.isDirectory()) total += recordBytes(join(dir, name));
+		} catch {
+			// a file that vanished mid-scan costs a few bytes of accuracy
+		}
+	}
+	return total;
+}
+
+/** True when the run already produced a verdict, so nothing can be lost by pruning. */
+function sealed(dir: string): boolean {
+	if (existsSync(join(dir, "outcome.json"))) return true;
+	const state = readJson<{ exit?: unknown }>(join(dir, "state.json"));
+	if (state.kind === "ok" && state.value.exit) return true;
+	// The three files state.json replaced.
+	return existsSync(join(dir, "exit.json"));
+}
+
 /**
  * Sort one record into live or candidate.
  *
  * Live means "can still produce a verdict". Candidate means "no verdict, no
- * provable liveness, or already sealed": the only records age and count may pick.
+ * provable liveness, or already sealed": the only records a rule may pick.
  */
 function classify(
 	record: { dir: string; mtimeMs: number },
@@ -118,25 +169,54 @@ function classify(
 	isLive: ((runId: string) => boolean) | undefined,
 ): Candidate | "live" {
 	if (isLive?.(runId)) return "live";
-	const meta = readJson<MetaShape>(join(record.dir, "meta.json"));
-	const sealed = existsSync(join(record.dir, "exit.json")) || existsSync(join(record.dir, "outcome.json"));
-	if (!sealed && (!meta?.identity || identityAlive(meta.identity))) return "live";
+	const meta = value(readJson<MetaShape>(join(record.dir, "meta.json")));
+	const done = sealed(record.dir);
+	if (!done && (!meta?.identity || identityAlive(meta.identity))) return "live";
 	const startedAt = typeof meta?.startedAt === "number" ? meta.startedAt : record.mtimeMs;
-	return { runId, dir: record.dir, ageMs: Math.max(0, now - startedAt) };
+	return {
+		runId,
+		dir: record.dir,
+		ageMs: Math.max(0, now - startedAt),
+		bytes: recordBytes(record.dir),
+	};
 }
 
-/** The age rule plus the count cap, over candidates ordered oldest first. */
-function planRemovals(candidates: Candidate[], policy: RetentionPolicy): Set<string> {
+/**
+ * The age rule, the count cap and the size cap, over candidates ordered oldest
+ * first.
+ *
+ * The three rules are independent, and the oldest record is always the first to
+ * go: it is the one the age rule would remove next, and the one whose removal
+ * gets the total closer to every budget at once.
+ */
+function planRemovals(candidates: Candidate[], policy: RetentionPolicy, liveBytes: number): Set<string> {
 	const removable = new Set<string>();
+	let total = liveBytes;
+	for (const candidate of candidates) total += candidate.bytes;
+
 	for (const candidate of candidates) {
 		if (candidate.ageMs <= MIN_AGE_MS) continue;
-		if (policy.maxAgeDays > 0 && candidate.ageMs > policy.maxAgeDays * DAY_MS) removable.add(candidate.runId);
+		if (policy.maxAgeDays > 0 && candidate.ageMs > policy.maxAgeDays * DAY_MS) {
+			removable.add(candidate.runId);
+			total -= candidate.bytes;
+		}
 	}
+
 	const surplus = candidates.length - policy.keepRuns;
 	if (surplus > 0) {
-		// Oldest first, so capacity trimming removes what the age rule would remove next.
 		for (const candidate of candidates.slice(0, surplus)) {
-			if (candidate.ageMs > MIN_AGE_MS) removable.add(candidate.runId);
+			if (candidate.ageMs <= MIN_AGE_MS || removable.has(candidate.runId)) continue;
+			removable.add(candidate.runId);
+			total -= candidate.bytes;
+		}
+	}
+
+	if (policy.maxBytes > 0) {
+		for (const candidate of candidates) {
+			if (total <= policy.maxBytes) break;
+			if (candidate.ageMs <= MIN_AGE_MS || removable.has(candidate.runId)) continue;
+			removable.add(candidate.runId);
+			total -= candidate.bytes;
 		}
 	}
 	return removable;
@@ -151,8 +231,16 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 	const policy = retentionPolicy();
 	const keepRuns = Math.max(0, options.keepRuns ?? policy.keepRuns);
 	const maxAgeDays = Math.max(0, options.maxAgeDays ?? policy.maxAgeDays);
+	const maxBytes = Math.max(0, options.maxBytes ?? policy.maxBytes);
 	const root = options.root ?? delegateRoot();
-	const result: PruneResult = { scanned: 0, removed: [], kept: 0, live: [] };
+	const result: PruneResult = {
+		scanned: 0,
+		removed: [],
+		live: [],
+		kept: 0,
+		bytesFreed: 0,
+		bytesScanned: 0,
+	};
 
 	let names: string[];
 	try {
@@ -162,6 +250,7 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 	}
 
 	const candidates: Candidate[] = [];
+	let liveBytes = 0;
 	for (const name of names) {
 		const record = isRunRecord(root, name);
 		if (!record) continue;
@@ -169,26 +258,72 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 		const classified = classify(record, name, now, options.isLive);
 		if (classified === "live") {
 			result.live.push(name);
+			// A live record still occupies disk, so it counts toward the total even
+			// though no rule may remove it.
+			liveBytes += recordBytes(record.dir);
 			continue;
 		}
+		result.bytesScanned += classified.bytes;
 		candidates.push(classified);
 	}
+	result.bytesScanned += liveBytes;
 
-	// Oldest first: the age rule and the count cap both want that order.
+	// Oldest first: the age rule, the count cap and the size cap all want that order.
 	candidates.sort((left, right) => right.ageMs - left.ageMs);
-	const removable = planRemovals(candidates, { keepRuns, maxAgeDays });
+	const removable = planRemovals(candidates, { keepRuns, maxAgeDays, maxBytes }, liveBytes);
 
 	for (const candidate of candidates) {
 		if (!removable.has(candidate.runId)) {
 			result.kept += 1;
 			continue;
 		}
+		releaseWorktree(root, candidate.dir);
 		try {
 			rmSync(candidate.dir, { recursive: true, force: true });
 			result.removed.push(candidate.runId);
+			result.bytesFreed += candidate.bytes;
 		} catch {
 			result.kept += 1;
 		}
 	}
 	return result;
+}
+
+/**
+ * Remove the git worktree a record created, if it is inside our own root.
+ *
+ * The record is the only pointer to the checkout, so removing one without the
+ * other leaves an orphan directory that `git worktree list` reports forever. A
+ * path outside the record root is left alone: it is not ours to delete.
+ */
+function releaseWorktree(root: string, dir: string): void {
+	const outcome = value(readJson<OutcomeShape>(join(dir, "outcome.json")));
+	const path = outcome?.worktree?.path;
+	if (!path) return;
+	const worktreeRoot = resolve(root, "worktrees");
+	const resolved = resolve(path);
+	if (!resolved.startsWith(worktreeRoot + "/") && resolved !== worktreeRoot) return;
+	try {
+		rmSync(resolved, { recursive: true, force: true });
+	} catch {
+		// a checkout that cannot be removed is a directory, not a pruning failure
+	}
+}
+
+/** Total bytes a record directory holds, for a caller that wants to report it. */
+export function bytesOf(dir: string): number {
+	try {
+		return recordBytes(dir);
+	} catch {
+		return 0;
+	}
+}
+
+/** Size of one file, or 0. Used by tests and by the byte cap. */
+export function fileBytes(path: string): number {
+	try {
+		return statSync(path).size;
+	} catch {
+		return 0;
+	}
 }
