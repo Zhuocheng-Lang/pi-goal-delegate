@@ -516,14 +516,29 @@ function killGroup(runtime: Runtime, signal: NodeJS.Signals): void {
  * it could not prove it. Cancelling the run is not cancelling a waiter: an
  * await that gave up leaves this untouched.
  */
-async function cancelRun(
+function cancelRun(
 	runtime: Runtime,
 	handle: RunHandle,
 	reason: KillReason,
 	graceMs = 3000,
 ): Promise<RunOutcome> {
 	if (runtime.finalizing) return runtime.finalizing;
+	// Claim the settle before the first await. The ladder below takes seconds —
+	// a graceful signal, a grace period, a fence — and the watcher finalizes the
+	// moment it sees the supervisor's sealed exit record. When the watcher won
+	// that race, the outcome was built before the ladder had measured anything,
+	// so the run reported `containmentVerdict: undefined` while the tree was
+	// provably gone. A cancel owns the settle from here.
+	runtime.finalized = true;
+	runtime.owner?.destroy();
+	runtime.owner = undefined;
 	if (!runtime.killReason) runtime.killReason = reason;
+	runtime.finalizing = cancelLadder(runtime, handle, graceMs);
+	return runtime.finalizing;
+}
+
+/** The ladder itself: signal, fence, verify, then seal once. */
+async function cancelLadder(runtime: Runtime, handle: RunHandle, graceMs: number): Promise<RunOutcome> {
 	if (handle.canReap) {
 		killGroup(runtime, "SIGTERM");
 		const deadline = Date.now() + Math.max(0, graceMs);
@@ -558,7 +573,9 @@ async function cancelRun(
 		runtime.containmentVerdict = verdict.verdict;
 		if (verdict.verdict === "leaked") runtime.leakedPids = verdict.remaining;
 	}
-	return finalize(runtime, handle);
+	// Sealed here, not through finalize(): finalize() would return the promise it
+	// is already inside.
+	return seal(runtime, handle);
 }
 
 function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {

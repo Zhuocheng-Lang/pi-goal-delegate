@@ -188,6 +188,9 @@ test("cancel: a grandchild that outlives its parent is fenced and verified gone"
 	await waitFor(() => napPids(handle.runId).length > 0, { label: "the grandchild to start" });
 	const outcome = await handle.cancel("abort");
 	assert.equal(outcome.status, "aborted");
+	// A cancel owns its own settle. When the watcher won that race the outcome was
+	// sealed before the ladder measured anything, and the verdict was undefined.
+	assert.ok(outcome.containmentVerdict, "a cancel always measures containment: " + String(outcome.containmentVerdict));
 	assert.deepEqual(outcome.leakedPids ?? [], [], "the fence proved absence");
 	assert.deepEqual(napPids(handle.runId), [], "no grandchild survived");
 });
