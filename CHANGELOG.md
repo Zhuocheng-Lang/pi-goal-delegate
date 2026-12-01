@@ -4,6 +4,55 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `resultSchema` and `delegate_complete({ result })` provide validated, bounded
+  structured output for codemode orchestration.
+- Explicit `maxDepth` budgets (0-3) allow nested delegation with depth, spend,
+  and deadline attenuation. The default remains one level.
+- Worktree outcomes include diff metadata, an applicable `changes.patch`, and an
+  apply check. `/delegate` adds `--depth` and `--schema`.
+- A compact `control.jsonl` preserves accounting and breaker events after the raw
+  child log reaches its cap.
+- `resultSchema` is audited at admission: a schema no value could satisfy (an
+  unresolved `$ref`, a shape TypeBox cannot evaluate) is refused there, instead of
+  failing every completion claim the child can never repair.
+
+### Fixed
+
+- `verify` now gates completion inside the live child so a failed check can be
+  repaired before exit; the parent still independently re-runs it with the same
+  environment-drop policy.
+- Steering is queued with Pi's `steer` delivery at `turn_start`, rather than held
+  until `agent_settled` where a completing child could miss it.
+- The parent runs the shared circuit breakers and reserves admission slots
+  synchronously, closing the concurrent-start race.
+- Ordinary completion messages include the full outcome within a 24,000-character
+  total budget instead of always requiring a second `delegate_await` call.
+- Resuming a worktree-backed run reuses its checkout and records `resumedFrom`.
+  Retention preserves dirty/shared checkouts and uses `git worktree remove` for
+  clean ones instead of recursively deleting them.
+- An admitted run no longer holds two admission slots. The reservation was
+  decremented only when `start()` returned, so a run inside its inline window was
+  counted by both `runningCount` and the reservation and refused starts the live
+  limit still allowed.
+- `control.jsonl` decodes with a stateful UTF-8 decoder, flushes the last line
+  written without a newline, and keeps string-valued assistant content. Chunk-wise
+  `toString()` replaced a split multi-byte character with U+FFFD, which corrupted
+  the last text and the call signature the repetition breaker compares.
+- `delegate_complete` honours its abort signal and the run's deadline before it
+  starts the verification command, and rechecks the run after the gate returns. A
+  cancelled or expired run no longer spends a further two minutes in a check whose
+  answer cannot be recorded.
+- A rejected structured result names the failing instance path and reason, and a
+  schema that throws is reported as unusable rather than as a wrong value.
+- The child's goal prompt reports the minutes it actually has, not the parent's
+  request, when a nested deadline cuts the budget short.
+- `/delegate --verify` is described as the completion gate it is, and
+  `maxCostUsd` is documented as a per-run ceiling rather than a tree-wide budget.
+
 ## [0.1.0] - 2026-12-01
 
 First published release under the package name `pi-goal-delegate`. It replaces

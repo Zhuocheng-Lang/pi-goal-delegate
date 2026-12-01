@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand a self-contained goal to a fresh child agent under a verification contract, then let its completion wake the session. Use for work worth many turns in a clean context, for parallel fan-out through codemode, for a goal that outlives one Pi session, and whenever a task needs evidence rather than a claim.
+description: Hand a self-contained goal to a fresh child agent under a verification contract, then let its completion wake the session. Use when the work needs many turns in a clean context, when you fan out parallel goals through codemode, when a goal outlives one Pi session, or when a task needs evidence rather than a claim.
 ---
 
 # Delegation
@@ -19,11 +19,12 @@ When a task takes one tool call, needs user input at each step, or requires this
 
 ## Write the contract
 
-Each parameter has a schema in `delegate_start`. Shape the three contract fields and overrides as follows:
+Each parameter has a schema in `delegate_start`. Shape the contract fields and overrides as follows:
 
 - **goal**: Name the target artifact in one imperative objective: `"Make pnpm test pass in packages/app"` instead of `"look at the tests"`.
 - **doneWhen**: State a falsifiable condition: a command exits 0, a test passes, or a file has specific content.
-- **verify**: When a single command proves the goal, pass it here. The parent runs it after the child claims completion, and a non-zero exit turns the run into `unverified`. `doneWhen` is prose for the child; `verify` is the check the parent actually runs.
+- **verify**: Pass the single command that proves the goal. It gates `delegate_complete`. A failure returns the output to the live child for repair. After a passing claim, the parent independently re-runs the command with the same dropped-environment policy. A parent failure turns the run into `unverified`.
+- **resultSchema**: Pass a JSON Schema so codemode gets deterministic structured output. `delegate_start` refuses an unusable schema (an unresolved `$ref`) up front instead of letting it fail every completion. The child must then supply `delegate_complete({ summary, evidence, result })`. `delegate_complete` rejects an invalid result shape and keeps the run alive.
 - **context**: Include only non-discoverable facts: prior decisions, exact paths, constraints, and files to leave unchanged. Omit conversation transcripts.
 - **Overrides**:
   - When the work is read-only or restricted, pass `tools` (for example `"read,grep"`).
@@ -31,22 +32,18 @@ Each parameter has a schema in `delegate_start`. Shape the three contract fields
   - When a refactor exceeds the 90th-percentile budget (150 turns, 60 minutes), raise `maxTurns`. Split a slow goal instead of raising `timeoutMinutes`.
   - When the run must survive closing Pi, pass `scope: "workspace"`. Only a later session in the same directory re-adopts it.
   - When the host cannot answer permission asks or must exclude ambient extensions, skills, MCP servers, and context files, pass `isolated: true`.
-  - When two children would edit the same tree, pass `worktree: true`. Each gets its own checkout and branch, recorded in `outcome.worktree`.
-  - When the goal continues earlier work, pass `resumeFrom` with the previous run id instead of repeating its context.
-  - When spend must be bounded, pass `maxCostUsd`. A run that crosses it ends as `limit`.
+  - When two children would edit the same tree, pass `worktree: true`. Each gets its own checkout and branch. Read `outcome.integration` for status, diff stat, `changes.patch`, and `applyCheck`. Nothing is auto-committed or merged.
+  - When the child must decompose its goal, pass `maxDepth` (0-3). Default 0 disables nested delegation. A child stays within the parent's depth, spend, and deadline limits.
+  - When the goal continues earlier work, pass `resumeFrom` with the previous run id instead of repeating its context. A worktree-backed run resumes in the same checkout. `resumedFrom` records the lineage. The new run gets a fresh budget.
+  - When a run needs a spend cap, pass `maxCostUsd`. A run that crosses the cap ends as `limit`. The cap applies to one run only. A child's cap stays at or below its parent's cap. The platform sums no caps across the tree.
 
 ## Steer instead of restarting
 
-`delegate_send(runId, text)` hands a running child one message. It is read at the
-child's next turn start, so it redirects work already in progress. Correcting
-course costs one call; cancelling and starting again costs the whole budget and
-the context.
+`delegate_send(runId, text)` hands a running child one message. The child reads it at its next turn start. Pi queues it with `deliverAs: "steer"`, so it lands before the next model call instead of waiting for settle. Correcting course costs one call. Restarting costs the whole budget and the context.
 
 ## At most a few at once
 
-One session keeps `PI_DELEGATE_MAX_LIVE` delegations live, four by default. A
-larger fan-out is refused with the live runs named. Fan out in waves, or raise the
-limit deliberately.
+One session keeps `PI_DELEGATE_MAX_LIVE` delegations live, four by default. `delegate_start` refuses a larger fan-out and names the live runs. Fan out in waves, or raise the limit deliberately.
 
 ## Fan out in codemode, wait outside it
 
@@ -66,8 +63,8 @@ Keep each codemode script to at most one `delegate_await` call within the 60-sec
 
 | Status | Meaning | Next action |
 |---|---|---|
-| `complete` | The child called `delegate_complete`. `verified: true` means the parent's own check passed; `"not-run"` means there was no check to run. | With `verified: true`, report success. With `"not-run"`, verify the `evidence` (run the command or read the diff) yourself first. |
-| `unverified` | The child claimed completion and the parent's `verify` command failed. | Read `verification.output`; the work is not done, whatever the child said. |
+| `complete` | The child passed its completion gate. `verified: true` means the parent's independent `verify` run also passed. `"not-run"` means the parent supplied no `verify` command. Structured output is in `result`. | With `verified: true`, report success and consume `result` directly. With `"not-run"`, verify the `evidence` or `result` yourself first. |
+| `unverified` | The child claimed completion and the parent's `verify` command failed. | Read `verification.output`. The work is not done, whatever the child said. |
 | `blocked` | The child needs a decision, credential, or fact. It is in `needs`, not `evidence`. | Start a new delegation with the answer in `context`, or ask the user. |
 | `no_progress` | A circuit breaker fired: repeated call, repeated failure, or two identical idle turns. | Narrow the goal or change the approach instead of restarting the same goal. |
 | `limit` | The turn budget or the spend cap ran out before a verdict. | Raise `maxTurns`/`maxCostUsd` or split the goal. |
