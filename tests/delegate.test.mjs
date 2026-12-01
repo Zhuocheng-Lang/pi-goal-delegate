@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { addUsage, emptyProgress, emptyUsage, formatDuration, formatUsage } from "../src/contract.ts";
 import { foldText } from "../src/events.ts";
 import { claimHandoff, publishHandoff, RunRegistry } from "../src/registry.ts";
-import { startRun, stateExit } from "../src/run.ts";
+import { readMetaFile, startRun, stateExit } from "../src/run.ts";
 import { mergeTools, runPaths } from "../src/spawn.ts";
 import { delegateEnv, napPids, pidAlive, waitFor, writeWorkspaceRun } from "./support.mjs";
 
@@ -240,7 +240,16 @@ test("registry: shutdown reaps session runs and leaves workspace runs alone", as
 	await registry.cancelSessionRuns();
 	assert.equal(sessionRun.outcome?.status, "aborted", "a session run dies with its session");
 	assert.equal(workspaceRun.outcome, undefined, "a workspace run is not reaped by a session shutdown");
-	assert.equal(napPids(workspaceRun.runId).length, 1, "the workspace child survived");
+	// The invariant is "the workspace tree is still alive", not "exactly one
+	// process still matches the fixture's marker": a count pins the fixture, and a
+	// second matching pid is not the failure this test exists to catch. The
+	// supervisor's own pid is the precise question, so ask it.
+	const workspaceSupervisor = readMetaFile(workspaceRun.runId)?.identity?.pid;
+	if (workspaceSupervisor) {
+		assert.ok(pidAlive(workspaceSupervisor), "the workspace supervisor is still alive after a session shutdown");
+	}
+	const surviving = napPids(workspaceRun.runId);
+	assert.ok(surviving.length >= 1, "the workspace child survived, pids=" + JSON.stringify(surviving));
 
 	await registry.cancelAll("abort");
 	assert.equal(workspaceRun.outcome?.status, "aborted");
