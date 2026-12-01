@@ -52,8 +52,22 @@ jobs:
             exit 1
           fi
 
+      # A published version is immutable, so a re-run of this job has nothing
+      # left to do. Failing on "cannot publish over 0.2.0" would turn a retry
+      # after an unrelated flake into a reason to retag the release.
+      - name: Check the registry for this version
+        id: registry
+        run: |
+          if npm view "pi-goal-delegate@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${GITHUB_REF_NAME} is already on the registry"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # --provenance needs the id-token above. No registry-url on setup-node: it
       # would write an .npmrc with an empty token, and npm would present that
       # credential instead of the OIDC identity.
       - name: Publish
+        if: steps.registry.outputs.published == 'false'
         run: npm publish --provenance --access public
