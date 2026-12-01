@@ -1,0 +1,59 @@
+name: Release
+
+# A tag is the only trigger. An untagged publish would ship whatever happens to
+# be on a branch, and a version that disagrees with its tag is unrecoverable on
+# npm: a version number can be unpublished from the registry for 72 hours and
+# never re-used.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish to npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # OIDC for npm trusted publishing. No NPM_TOKEN secret is stored: the
+      # registry verifies this workflow's identity, and npm records a
+      # provenance attestation that names the commit the tarball came from.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.23.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The tag names a release, not a commit that happens to build. Publish
+      # only when the suite that gates every other push also passes here.
+      - name: Verify
+        run: pnpm run verify
+
+      - name: Refuse a tag that disagrees with package.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          declared="$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$declared" ]; then
+            echo "::error::tag $TAG does not match package.json $declared"
+            exit 1
+          fi
+
+      # --provenance needs the id-token above. No registry-url on setup-node: it
+      # would write an .npmrc with an empty token, and npm would present that
+      # credential instead of the OIDC identity.
+      - name: Publish
+        run: npm publish --provenance --access public
