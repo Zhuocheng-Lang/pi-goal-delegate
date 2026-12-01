@@ -1,0 +1,14 @@
+# pnpm settings for this project.
+#
+# pnpm 12 refuses an install whose dependency build scripts nobody has decided
+# on ("Packages awaiting approval"), and it does so as a hard error in CI. This
+# project needs neither script: @google/genai's preinstall only echoes, and
+# protobufjs's postinstall only prints a banner. Denying them here keeps the
+# install deterministic and stops an unreviewed postinstall from first running
+# on a CI runner. Denying them was verified to leave `pnpm run typecheck` and
+# the whole test suite passing.
+#
+# This file is pnpm configuration, not a workspace: it declares no packages.
+allowBuilds:
+  '@google/genai': false
+  protobufjs: false
