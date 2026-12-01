@@ -1,6 +1,6 @@
 {
   "name": "pi-goal-delegate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Bounded delegation for Pi: one self-contained goal, a fresh child agent, and a contract that says when it is done and what proves it.",
   "type": "module",
   "license": "MPL-2.0",

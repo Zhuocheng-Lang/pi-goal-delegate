@@ -509,10 +509,11 @@ pnpm run test:coverage
 | `tests/guard.test.mjs` | the child-side recursion guard, parameter validation, declared bounds |
 | `tests/containment.test.mjs` | the containment verdict model, signal-0 probing, a real cancel that must prove the tree gone, `isFailure`. Portable: this is the suite the macOS CI job runs. |
 | `tests/gates.test.mjs` | the live-admission gate, the spend cap, verified completion, the adoption claim, steering, worktrees, and typed record reads |
+| `tests/result-schema.test.mjs` | the `resultSchema` admission audit and the instance path a rejected value is told |
 
 `tests/support.mjs` holds what every suite needs: temporary directories removed
 when the test ends, the `PI_DELEGATE_*` environment restored after each test, and
-`waitFor` in place of fixed sleeps. 187 tests, no model and no network.
+`waitFor` in place of fixed sleeps. 188 tests, no model and no network.
 
 CI runs the whole suite on Linux against Node 22, 24 and 26, and runs
 `tests/containment.test.mjs` plus `tests/gates.test.mjs` on `macos-latest`: those

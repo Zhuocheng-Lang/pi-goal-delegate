@@ -4,54 +4,62 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-01
 
 ### Added
 
-- `resultSchema` and `delegate_complete({ result })` provide validated, bounded
-  structured output for codemode orchestration.
-- Explicit `maxDepth` budgets (0-3) allow nested delegation with depth, spend,
-  and deadline attenuation. The default remains one level.
-- Worktree outcomes include diff metadata, an applicable `changes.patch`, and an
-  apply check. `/delegate` adds `--depth` and `--schema`.
-- A compact `control.jsonl` preserves accounting and breaker events after the raw
-  child log reaches its cap.
-- `resultSchema` is audited at admission: a schema no value could satisfy (an
-  unresolved `$ref`, a shape TypeBox cannot evaluate) is refused there, instead of
-  failing every completion claim the child can never repair.
+- **Structured results.** `delegate_start({ resultSchema })` and a third
+  `delegate_complete(summary, evidence, result)` argument give a codemode
+  orchestrator a validated JSON value instead of prose it has to parse. The value
+  is capped at 64,000 characters, and a rejection names the failing instance path
+  and the reason, so the repair is one call rather than a guess.
+- **An admission audit for that schema.** A `resultSchema` that no value could
+  satisfy - an unresolved local `$ref`, a reference into a document this package
+  cannot reach, a shape TypeBox cannot evaluate - is refused at `delegate_start`,
+  where the caller can still fix the contract, instead of failing every completion
+  claim the child has no way to repair.
+- **Nested delegation.** `maxDepth` (0-3) and `/delegate --depth` let a child
+  decompose its own goal. Depth, spend and deadline attenuate down the tree: one
+  `attenuationRefusal` in `contract.ts` answers for every entry point, and a
+  child's goal prompt reports the minutes the run actually has rather than the
+  minutes its parent asked for.
+- **Worktree integration.** A worktree run's outcome carries `integration`: HEAD,
+  dirty status with git's positional columns intact, diff statistics, an
+  applicable `changes.patch` covering committed, tracked-uncommitted and untracked
+  work, and the result of `git apply --check` against the original repository.
+  `applyCommand` is the explicit integration path; nothing is committed or merged
+  automatically.
+- **`control.jsonl`.** Compact turn, usage, cost, text and breaker records beside
+  the capped raw log, so a 32 MiB payload cap can no longer blind the parent's
+  budgets or its no-progress enforcement. The stream decodes statefully: a chunk
+  that splits a multi-byte character no longer corrupts the last text or a call
+  signature, and a final line without a newline is still folded.
+- `/delegate` adds `--depth` and `--schema`.
+
+### Changed
+
+- **`verify` gates the completion claim instead of auditing it afterwards.** It
+  runs inside the live child at `delegate_complete`: a failure returns the command
+  output to the child for repair, and only a passing claim terminates the run. A
+  cancelled or expired run does not start the check at all. The parent then
+  independently re-runs the same command under the same `PI_DELEGATE_ENV_DROP`
+  policy, and `childVerification` keeps the two records apart.
+- **Steering is delivered as `steer` at `turn_start`** instead of being held
+  until `agent_settled`, where a child that was already done could miss it.
+- **A resume continues the checkout.** Resuming a worktree-backed run reuses that
+  worktree instead of moving back to the shared tree, and records `resumedFrom`.
+  Retention removes a clean checkout through `git worktree remove` and preserves a
+  dirty or shared one, including the checkout of a run that never sealed.
+- **An ordinary completion carries the whole outcome** within a 24,000-character
+  budget, so the parent does not spend a second call on what it already has. The
+  compact form keeps `summary`, `evidence` and `needs` as the distinct fields
+  they are.
 
 ### Fixed
 
-- `verify` now gates completion inside the live child so a failed check can be
-  repaired before exit; the parent still independently re-runs it with the same
-  environment-drop policy.
-- Steering is queued with Pi's `steer` delivery at `turn_start`, rather than held
-  until `agent_settled` where a completing child could miss it.
-- The parent runs the shared circuit breakers and reserves admission slots
-  synchronously, closing the concurrent-start race.
-- Ordinary completion messages include the full outcome within a 24,000-character
-  total budget instead of always requiring a second `delegate_await` call.
-- Resuming a worktree-backed run reuses its checkout and records `resumedFrom`.
-  Retention preserves dirty/shared checkouts and uses `git worktree remove` for
-  clean ones instead of recursively deleting them.
-- An admitted run no longer holds two admission slots. The reservation was
-  decremented only when `start()` returned, so a run inside its inline window was
-  counted by both `runningCount` and the reservation and refused starts the live
-  limit still allowed.
-- `control.jsonl` decodes with a stateful UTF-8 decoder, flushes the last line
-  written without a newline, and keeps string-valued assistant content. Chunk-wise
-  `toString()` replaced a split multi-byte character with U+FFFD, which corrupted
-  the last text and the call signature the repetition breaker compares.
-- `delegate_complete` honours its abort signal and the run's deadline before it
-  starts the verification command, and rechecks the run after the gate returns. A
-  cancelled or expired run no longer spends a further two minutes in a check whose
-  answer cannot be recorded.
-- A rejected structured result names the failing instance path and reason, and a
-  schema that throws is reported as unusable rather than as a wrong value.
-- The child's goal prompt reports the minutes it actually has, not the parent's
-  request, when a nested deadline cuts the budget short.
-- `/delegate --verify` is described as the completion gate it is, and
-  `maxCostUsd` is documented as a per-run ceiling rather than a tree-wide budget.
+- The parent observes the shared circuit breakers from the child's stream, and
+  admission slots are reserved synchronously, so a concurrent `Promise.all` cannot
+  start more children than the live limit allows.
 
 ## [0.1.0] - 2026-12-01
 
@@ -200,4 +208,5 @@ so there is no `[Unreleased]` section to merge forward.
   environment is still inherited by default, because a provider key in it is how
   the child authenticates.
 
+[0.2.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/releases/tag/v0.1.0
