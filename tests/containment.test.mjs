@@ -106,7 +106,19 @@ test("containment: cancel proves the tree gone when the platform can see it", as
 	assert.equal(outcome.status, "aborted");
 	assert.ok(existsSync(runPaths(handle.runId).state), "the supervisor sealed its record");
 	assert.ok(stateExit(runPaths(handle.runId)), "and that record carries the exit");
-	assert.ok(["gone", "unproven"].includes(outcome.containmentVerdict), "a cancel never reports a leak here");
+	assert.ok(
+		["gone", "unproven"].includes(outcome.containmentVerdict),
+		"a cancel never reports a leak here: verdict=" +
+			String(outcome.containmentVerdict) +
+			" leaked=" +
+			JSON.stringify(outcome.leakedPids ?? []) +
+			" group=" +
+			String(meta?.pgid) +
+			" probe=" +
+			String(meta?.pgid ? probeGroup(meta.pgid) : "no-group") +
+			" exit=" +
+			JSON.stringify(stateExit(runPaths(handle.runId)) ?? null),
+	);
 	if (outcome.containmentVerdict === "unproven") {
 		assert.equal(process.platform, "win32", "only a platform with no process table may say unproven");
 	}

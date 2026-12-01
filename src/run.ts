@@ -547,7 +547,10 @@ async function cancelRun(
 		// one that never died.
 		const identities = runtime.identity ? [runtime.identity] : [];
 		let verdict = verifyGone(runtime.spec.runId, identities, runtime.groups);
-		const verifyDeadline = Date.now() + Math.max(0, graceMs > 0 ? 2000 : 1000);
+		// The window is the fence's own grace, not a guess about how long a
+		// process takes to die: a supervisor that has to flush two streams and seal
+		// its record can easily outlast a second on a loaded runner.
+		const verifyDeadline = Date.now() + Math.max(1000, Math.min(graceMs, 3000)) + 3000;
 		while (verdict.verdict === "leaked" && Date.now() < verifyDeadline) {
 			await sleep(100);
 			verdict = verifyGone(runtime.spec.runId, identities, runtime.groups);
