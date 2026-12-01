@@ -5,8 +5,9 @@
  * are worth separating there, because they need different repairs:
  *
  * - the value does not satisfy the schema: the child rewrites the value;
- * - the schema itself is unusable - a dangling `$ref`, a shape TypeBox cannot
- *   evaluate: no value can satisfy it. The child can never complete, and every
+ * - the schema itself is unusable - a dangling `$ref`, a reference into a
+ *   document this package cannot reach, a shape TypeBox cannot evaluate: no
+ *   value can satisfy it. The child can never complete, and every
  *   retry spends budget on a dead end. That case is caught at admission, in the
  *   parent, where the caller can still fix the contract.
  */
@@ -44,9 +45,17 @@ function pointer(schema: unknown, fragment: string): unknown {
 	return cursor;
 }
 
-/** Every local `$ref` in the document that points at nothing. */
-function danglingRefs(schema: unknown): string[] {
-	const found = new Set<string>();
+/** `$ref` values this package cannot resolve, split by the reason. */
+interface RefAudit {
+	/** Local pointers that name nothing in this document. */
+	dangling: string[];
+	/** References into another document, for which this package has no resolver. */
+	external: string[];
+}
+
+function auditRefs(schema: unknown): RefAudit {
+	const dangling = new Set<string>();
+	const external = new Set<string>();
 	const visit = (node: unknown): void => {
 		if (Array.isArray(node)) {
 			for (const item of node) visit(item);
@@ -54,18 +63,25 @@ function danglingRefs(schema: unknown): string[] {
 		}
 		if (typeof node !== "object" || node === null) return;
 		for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-			if (key === "$ref" && typeof value === "string" && value.startsWith("#")) {
+			if (key === "$ref" && typeof value === "string") {
+				if (!value.startsWith("#")) {
+					// `other.json#/t` and `https://.../t` name a document nothing here
+					// loads. TypeBox answers false for every value rather than throwing,
+					// so a sample could never expose it: the audit has to say the name.
+					external.add(value);
+					continue;
+				}
 				// `#` is the whole document; `#name` is an anchor, not a pointer, and
 				// is left to the validator rather than judged here.
 				const fragment = value.slice(1);
-				if (fragment !== "" && fragment.startsWith("/") && pointer(schema, fragment) === undefined) found.add(value);
+				if (fragment !== "" && fragment.startsWith("/") && pointer(schema, fragment) === undefined) dangling.add(value);
 				continue;
 			}
 			visit(value);
 		}
 	};
 	visit(schema);
-	return [...found];
+	return { dangling: [...dangling], external: [...external] };
 }
 
 /** Values every JSON document can be classified against, for a liveness probe. */
@@ -75,14 +91,17 @@ const SAMPLES: readonly unknown[] = [null, {}, [], "", 0, true];
  * Why a schema cannot be used at all, or undefined when it is worth admitting.
  *
  * `Value.Check` answers false for a value that does not match, which is the
- * right answer. A dangling `$ref` makes it answer false for *every* value:
- * TypeBox fails closed, and a completion contract that fails closed on purpose
- * on nothing is a trap rather than a gate.
+ * right answer. A `$ref` that resolves nowhere makes it answer false for *every*
+ * value: TypeBox fails closed, and a completion contract that fails closed on
+ * purpose on nothing is a trap rather than a gate.
  */
 export function auditResultSchema(schema: Record<string, unknown>): string | undefined {
-	const dangling = danglingRefs(schema);
+	const { dangling, external } = auditRefs(schema);
 	if (dangling.length > 0) {
 		return `resultSchema has an unresolved $ref (${dangling.slice(0, 3).join(", ")}), so no result could ever satisfy it.`;
+	}
+	if (external.length > 0) {
+		return `resultSchema has a $ref into another document (${external.slice(0, 3).join(", ")}), which cannot be resolved here, so no result could ever satisfy it.`;
 	}
 	try {
 		for (const sample of SAMPLES) Value.Check(schema as never, sample);

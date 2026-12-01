@@ -53,6 +53,18 @@ test("result schema: a malformed pointer is a refusal, not a thrown decode error
 	assert.match(String(problem), /unresolved \$ref \(#\/\$defs\/100%\)/);
 });
 
+test("result schema: a $ref into another document is refused by name", () => {
+	// Nothing here loads an external document, and TypeBox answers false for
+	// every value instead of throwing. Such a $ref passed every sample probe and
+	// then failed every completion claim the child made, so the audit says the
+	// name instead of admitting a contract that cannot pass.
+	for (const ref of ["other.json#/$defs/t", "https://example.com/schema.json", "/abs/schema.json#/t"]) {
+		const problem = String(auditResultSchema({ type: "object", properties: { a: { $ref: ref } } }));
+		assert.match(problem, /into another document/, ref);
+		assert.ok(problem.includes(ref), "the refusal names the reference it cannot resolve");
+	}
+});
+
 test("result schema: a failure names the path and the reason", () => {
 	const detail = describeSchemaErrors(files, { files: "one.ts" });
 	assert.match(detail, /\/files: must be array/, "the child is told which field is wrong, not just that one is");

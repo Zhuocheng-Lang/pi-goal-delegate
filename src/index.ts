@@ -39,6 +39,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerDelegateCommand } from "./command.ts";
 import {
+	attenuationRefusal,
 	DEFAULT_MAX_COST_USD,
 	DEFAULT_MAX_DEPTH,
 	DEFAULT_MAX_TURNS,
@@ -371,14 +372,14 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (!Number.isInteger(requestedMaxDepth) || requestedMaxDepth < 0 || requestedMaxDepth > MAX_MAX_DEPTH) {
 				throw new Error(`maxDepth must be an integer from 0 to ${MAX_MAX_DEPTH}.`);
 			}
-			if (parentSpec && requestedMaxDepth > inheritedMaxDepth) {
-				throw new Error(`maxDepth must be at most ${inheritedMaxDepth} in this delegation.`);
-			}
-			const inheritedCost = parentSpec?.maxCostUsd ?? 0;
-			const spendCap = params.maxCostUsd ?? (parentSpec ? inheritedCost : maxCostUsd());
-			if (inheritedCost > 0 && (spendCap <= 0 || spendCap > inheritedCost)) {
-				throw new Error(`maxCostUsd must be greater than 0 and at most ${inheritedCost} in this delegation.`);
-			}
+			const spendCap = params.maxCostUsd ?? (parentSpec ? (parentSpec.maxCostUsd ?? 0) : maxCostUsd());
+			// The attenuation rule lives in contract.ts, so this check and the one
+			// registry.start() runs cannot drift into two different answers.
+			const refusal = attenuationRefusal(
+				{ depth: parentSpec?.depth, maxDepth: parentSpec?.maxDepth, maxCostUsd: parentSpec?.maxCostUsd },
+				{ maxDepth: requestedMaxDepth, maxCostUsd: spendCap },
+			);
+			if (refusal) throw new Error(refusal);
 			const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 			const registry = registryFor(ctx);
 			const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;

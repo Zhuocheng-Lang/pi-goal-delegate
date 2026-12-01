@@ -96,7 +96,7 @@ export interface ChildResult {
 	evidence?: string;
 	/** What the parent must provide. Only a blocked verdict carries one. */
 	needs?: string;
-	result?: import("./contract.ts").JsonValue;
+	result?: JsonValue;
 	/** The child's successful completion gate, before the parent's independent check. */
 	childVerification?: VerificationRecord;
 	turns?: number;

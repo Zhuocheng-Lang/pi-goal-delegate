@@ -335,8 +335,13 @@ export default function delegateWorker(pi: ExtensionAPI) {
 				}
 			}
 			finish("complete", params.summary, { evidence: params.evidence, result: structured, childVerification });
+			// A run with no gate has nothing for the parent to re-run: claiming an
+			// independent recheck would overstate what this run proved.
+			const closing = spec.verify
+				? "Goal recorded as complete after the child-side completion gate. Stop working now; the parent independently re-checks the claim."
+				: "Goal recorded as complete. Stop working now; the parent receives your summary and evidence.";
 			return {
-				content: [{ type: "text" as const, text: "Goal recorded as complete after the child-side completion gate. Stop working now; the parent independently re-checks the claim." }],
+				content: [{ type: "text" as const, text: closing }],
 				details: {},
 				terminate: true,
 			};

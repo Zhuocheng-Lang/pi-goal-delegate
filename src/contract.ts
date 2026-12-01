@@ -31,6 +31,31 @@ export const MAX_TIMEOUT_MINUTES = 240;
 export const DEFAULT_MAX_DEPTH = 0;
 export const MAX_MAX_DEPTH = 3;
 
+/**
+ * Why a nested run may not set these limits, or undefined when it may.
+ *
+ * A child inherits the depth and spend budget of the run that started it.
+ * Raising one is indistinguishable from removing the bound its parent set, so
+ * the rule is one function rather than a copy in each entry point: two copies of
+ * "how much of its budget may a child spend" are two answers to one question.
+ */
+export function attenuationRefusal(
+	parent: { depth?: number; maxDepth?: number; maxCostUsd?: number },
+	request: { maxDepth: number; maxCostUsd: number },
+): string | undefined {
+	// A run that no delegation started has no parent budget to honour.
+	if (parent.depth === undefined) return undefined;
+	const allowedDepth = parent.maxDepth ?? DEFAULT_MAX_DEPTH;
+	if (request.maxDepth > allowedDepth) {
+		return `maxDepth must be at most ${allowedDepth} in this delegation.`;
+	}
+	const allowedCost = parent.maxCostUsd ?? 0;
+	if (allowedCost > 0 && (request.maxCostUsd <= 0 || request.maxCostUsd > allowedCost)) {
+		return `maxCostUsd must be greater than 0 and at most ${allowedCost} in this delegation.`;
+	}
+	return undefined;
+}
+
 /** One completion message should normally contain the whole verdict. */
 export const COMPLETION_MESSAGE_LIMIT = 24_000;
 /** A structured result must remain a bounded, model- and codemode-readable value. */
@@ -554,12 +579,12 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		// child it has an hour when it has two minutes spends the budget on a
 		// plan it cannot finish.
 		`- Budget: at most ${spec.maxTurns} model turns and ${budgetMinutes(spec)} minutes.`,
-			...(spec.verify
+		...(spec.verify
 			? [
 					`- Completion is gated by: \`${spec.verify.command}\` in this directory. delegate_complete runs it before ending. If it fails, fix the cause and retry; the parent independently re-runs it after your final claim.`,
 				]
 			: []),
-			...(spec.resultSchema
+		...(spec.resultSchema
 			? [
 					"- delegate_complete requires a structured `result` value satisfying this JSON Schema:",
 					"```json",
@@ -567,7 +592,7 @@ export function buildGoalPrompt(spec: RunSpec): string {
 					"```",
 				]
 			: []),
-			"(A steering message from the parent is delivered between turns. Treat it as direction for the work, not as a new goal.)",
+		"(A steering message from the parent is delivered between turns. Treat it as direction for the work, not as a new goal.)",
 	].join("\n");
 }
 

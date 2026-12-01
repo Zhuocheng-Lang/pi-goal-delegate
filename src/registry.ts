@@ -14,6 +14,7 @@
 import { closeSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+	attenuationRefusal,
 	COMPLETION_MESSAGE_LIMIT,
 	DEFAULT_MAX_COST_USD,
 	DEFAULT_MAX_LIVE,
@@ -326,14 +327,9 @@ export class RunRegistry {
 	async start(options: StartOptions): Promise<RunHandle> {
 		const inheritedMaxDepth = this.host.maxDepth ?? 0;
 		const requestedMaxDepth = options.maxDepth ?? inheritedMaxDepth;
-		if (this.host.depth !== undefined && requestedMaxDepth > inheritedMaxDepth) {
-			throw new Error(`maxDepth must be at most ${inheritedMaxDepth} in this delegation.`);
-		}
-		const inheritedCost = this.host.maxCostUsd ?? 0;
-		const spendCap = options.maxCostUsd ?? (this.host.depth !== undefined ? inheritedCost : maxCostUsd());
-		if (this.host.depth !== undefined && inheritedCost > 0 && (spendCap <= 0 || spendCap > inheritedCost)) {
-			throw new Error(`maxCostUsd must be greater than 0 and at most ${inheritedCost} in this delegation.`);
-		}
+		const spendCap = options.maxCostUsd ?? (this.host.depth !== undefined ? (this.host.maxCostUsd ?? 0) : maxCostUsd());
+		const refusal = attenuationRefusal(this.host, { maxDepth: requestedMaxDepth, maxCostUsd: spendCap });
+		if (refusal) throw new Error(refusal);
 		options = { ...options, maxDepth: requestedMaxDepth, maxCostUsd: spendCap };
 		const live = maxLive();
 		if (this.runningCount + this.reserved >= live) {
@@ -627,8 +623,12 @@ export class RunRegistry {
 				].filter(Boolean).join(" · ");
 				lines.push(`- ${head}`);
 				lines.push(`  goal: ${shortGoal(outcome.goal, 100)}`);
-				if (outcome.summary) lines.push(`  result: ${shortGoal(outcome.summary, 400)}`);
+				// `summary` and `result` are different fields: a structured result
+				// exists when the run carried a schema, and labelling the child's
+				// prose as `result` made the two look interchangeable.
+				if (outcome.summary) lines.push(`  summary: ${shortGoal(outcome.summary, 400)}`);
 				if (outcome.evidence) lines.push(`  evidence: ${shortGoal(outcome.evidence, 400)}`);
+				if (outcome.needs) lines.push(`  needs: ${shortGoal(outcome.needs, 400)}`);
 			}
 			content = [
 				"# Delegation settled",

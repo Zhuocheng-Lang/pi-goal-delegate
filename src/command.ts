@@ -43,7 +43,7 @@ const USAGE = [
 	"  --context <facts>      only what the child cannot discover itself",
 	"  --tools <list>         child tool allowlist, e.g. read,grep",
 	"  --verify <command>     gates delegate_complete, then the parent re-runs it",
-	"  --cost <usd>           cumulative spend cap, 0 disables it",
+	"  --cost <usd>           per-run spend cap in USD, 0 disables it",
 	"  --depth <n>            maximum delegation-tree depth, 0-3 (default 0)",
 	"  --schema <json>        JSON Schema for the child's structured result",
 	"  --scope <session|workspace>  workspace survives Pi exiting",
