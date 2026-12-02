@@ -44,10 +44,11 @@ keeps working.
 
 ### Fixed
 
-- **A settle is claimed exactly when it is reported.** `delegate_start` and
-  `delegate_status` claim the outcomes they return, and nothing else, so an
-  aborted inline wait hands its settle back to the completion channel instead of
-  dropping it, and a reported settle is never announced twice.
+- **A settle is claimed only by an active caller.** `delegate_start` and
+  `delegate_status` leave every settle that races an abort on the completion
+  channel. A `codemode` hard deadline can discard a nested return value even
+  when the child settled during the abort, so redelivery is safer than a lost
+  outcome; an active caller still claims the settle it reports.
 - **The progress callback cannot read a handle that does not exist yet.**
   `registry.start({ onProgress })` passes the run id to the callback, so the
   callback no longer closes over the `const handle` that `await start()` has not
@@ -56,6 +57,11 @@ keeps working.
 - **A near-miss argument starts the run.** A known option name passed at the top
   level instead of inside `options` is lifted before validation, so `timeoutMinutes`
   is not a schema error.
+- **The run-root probe measures the path a start actually uses.** A missing
+  root is checked through its nearest existing ancestor, a symlink to a writable
+  directory is accepted, and the probe uses a unique exclusive file. Existing
+  files are never truncated, and a failed create, write, close or unlink fails
+  the check instead of letting a read-only root pass.
 - **`/delegate` takes its output sink as a dependency.** The print-mode path wrote
   to `process.stdout` directly, so the command suite had to replace that stream to
   read what it wrote; in a test runner that reports over the same stream, every

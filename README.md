@@ -466,8 +466,12 @@ entry that no longer resolves. A `warn` is a working installation with
 something to know.
 
 The same checks run at `session_start` for the one failure that used to be
-invisible: an unwritable record root. It produces a warning in the session instead
-of a delegation that fails six days later.
+invisible: an unwritable record root. A missing root is checked through its
+nearest existing ancestor, and a symlink to a writable directory is accepted.
+The probe uses a unique exclusive file and reports create, write, close or
+unlink failures, so it neither clobbers an existing file nor passes a read-only
+root. It produces a warning in the session instead of a delegation that fails
+six days later.
 
 `delegate_status` with no runs reports the run root and the record count as well, so
 an agent can tell "nothing has run" from "the record root moved".
@@ -572,6 +576,7 @@ pnpm run test:coverage
 | `tests/delegate.test.mjs` | lifecycle, event folding, containment, claims, the cancellation grace period, the status footer, reload |
 | `tests/command.test.mjs` | `/delegate` parsing, quoting, prefix resolution, every cancel form, doctor, the TUI and print paths |
 | `tests/surface.test.mjs` | the four-tool surface, the lean schema budget, option hoisting, the inline default, the `goal_wait` guidance, and the `onProgress` contract |
+| `tests/doctor.test.mjs` | real run-root probes: missing ancestors, read-only directories, exclusive cleanup, and symlinked roots |
 | `tests/worker.test.mjs` | the child's circuit breakers and terminal states, in a real subprocess |
 | `tests/events.test.mjs` | the event stream: unknown records, error carriers, the incremental tailer |
 | `tests/isolation.test.mjs` | directory-scoped workspace adoption, per-session registries |

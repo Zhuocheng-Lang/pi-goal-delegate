@@ -406,10 +406,10 @@ export class RunRegistry {
 		};
 		const handle = await startRun(request);
 		this.handles.set(handle.runId, handle);
-		// A settle this call returns is a settle this call reported: consuming on
-		// the outcome rather than on `settledInline` also covers the run that
-		// settled while the caller was aborting the wait.
-		if (handle.outcome) this.consume([handle.runId]);
+		// A codemode deadline can discard this nested return value even when the
+		// child settled while the wait was aborting. Leave that settle for the
+		// completion channel: a possible redelivery is recoverable, a lost one is not.
+		if (handle.outcome && !options.signal?.aborted) this.consume([handle.runId]);
 		this.release([handle.runId]);
 		return handle;
 	}
@@ -763,10 +763,10 @@ export class RunRegistry {
 				const handle = this.handles.get(id);
 				if (handle) stillRunning.push(liveOutcome(handle));
 			}
-			// Consume exactly what this call returns: an outcome the caller was handed
-			// must not also arrive as a message, and an outcome it was not handed
-			// must still be delivered. An abort before the settle returns none.
-			if (options.claim !== false) this.consume(settledIds);
+			// Consume exactly what an active caller receives. An aborted codemode
+			// script discards nested return values, so its outcomes must go back to
+			// the completion channel even when the abort raced the settle.
+			if (options.claim !== false && !options.signal?.aborted) this.consume(settledIds);
 			const result: AwaitResult = {
 				settled: mode === "any" ? outcomes.length > 0 : outcomes.length === known.length,
 				timedOutWaiting,

@@ -311,6 +311,42 @@ test("registry: an aborted inline wait still delivers the completion", async (t)
 	assert.match(deliveries[0].content, /complete/);
 });
 
+test("registry: a settle racing an aborted inline wait is still delivered", async (t) => {
+	delegateEnv(t, { name: "aborted-inline-race" });
+	const controller = new AbortController();
+	// onSettle refreshes the host before it resolves done. Aborting there puts
+	// the signal and the outcome in the same start() continuation deterministically.
+	const { registry, deliveries } = fakeRegistry(t, { refresh: () => controller.abort() });
+	const handle = await registry.start({
+		goal: "settles as the wait aborts",
+		maxTurns: 5,
+		timeoutMinutes: 5,
+		inlineSettleMs: 8000,
+		signal: controller.signal,
+	});
+	assert.equal(controller.signal.aborted, true);
+	assert.equal(handle.outcome?.status, "complete");
+	await waitFor(() => deliveries.length === 1, { label: "the completion the aborted caller could not receive" });
+});
+
+test("registry: a settle racing an aborted status wait is still delivered", async (t) => {
+	delegateEnv(t, { name: "aborted-status-race" });
+	const controller = new AbortController();
+	let armed = false;
+	const { registry, deliveries } = fakeRegistry(t, {
+		refresh: () => {
+			if (armed) controller.abort();
+		},
+	});
+	const handle = await registry.start({ goal: "abort the status waiter at settle", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	assert.equal(handle.outcome, undefined, "the waiter is installed before the fixture settles");
+	armed = true;
+	const result = await registry.awaitRuns({ runIds: [handle.runId], waitMs: 20_000, signal: controller.signal });
+	assert.match(String(result.note), /cancelled/);
+	assert.equal(result.outcomes.length, 1, "the settle raced the abort");
+	await waitFor(() => deliveries.length === 1, { label: "the completion the aborted status caller could not receive" });
+});
+
 test("registry: two settles coalesce into one message", async (t) => {
 	delegateEnv(t, { name: "coalesce" });
 	const { registry, deliveries } = fakeRegistry(t);

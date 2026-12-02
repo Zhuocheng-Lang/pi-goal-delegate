@@ -16,6 +16,7 @@
  * that has to be announced before it costs anything.
  */
 
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,41 +62,70 @@ function packageRoot(): string {
 }
 
 /**
- * Whether the run root exists, and whether a record could be written into it.
+ * Whether a directory accepts the same create, write and unlink a start needs.
  *
- * The probe writes a dotfile and unlinks it. `access(W_OK)` answers the same
- * question for the inode, but a mount can be readable and still refuse a create,
- * and a create is what a start does.
+ * The name is unique and opened exclusively: a health check must never truncate
+ * or remove an existing file, including a probe left by another process.
  */
 function probeWritable(root: string): { ok: boolean; detail: string } {
 	try {
-		const stats = lstatSync(root);
+		// Follow a symlink to a directory: the start path follows it too.
+		const stats = statSync(root);
 		if (!stats.isDirectory()) return { ok: false, detail: root + " is not a directory" };
-	} catch {
-		return { ok: false, detail: root + " does not exist yet; it is created on the first start" };
+	} catch (error) {
+		return { ok: false, detail: "cannot inspect " + root + ": " + (error as Error).message };
 	}
-	const probe = join(root, ".doctor-probe");
+	const probe = join(root, ".doctor-probe-" + process.pid + "-" + randomUUID());
 	let fd: number | undefined;
+	let created = false;
+	let problem: string | undefined;
 	try {
-		fd = openSync(probe, "w", 0o600);
+		fd = openSync(probe, "wx", 0o600);
+		created = true;
 		writeFileSync(fd, "probe");
 	} catch (error) {
-		return { ok: false, detail: "cannot create a record: " + (error as Error).message };
-	} finally {
-		if (fd !== undefined) {
-			try {
-				closeSync(fd);
-			} catch {
-				// the probe is removed below either way
-			}
-		}
+		problem = "cannot create and write a record: " + (error as Error).message;
+	}
+	if (fd !== undefined) {
 		try {
-			unlinkSync(probe);
-		} catch {
-			// a probe that cannot be removed is reported by the next run
+			closeSync(fd);
+		} catch (error) {
+			problem ??= "cannot close the probe: " + (error as Error).message;
 		}
 	}
-	return { ok: true, detail: "probed with a create and an unlink" };
+	if (created) {
+		try {
+			unlinkSync(probe);
+		} catch (error) {
+			problem ??= "cannot remove the probe: " + (error as Error).message;
+		}
+	}
+	if (problem) return { ok: false, detail: problem };
+	return { ok: true, detail: "probed with an exclusive create and an unlink" };
+}
+
+/** Probe the nearest existing path entry when the run root itself is missing. */
+function probeCreatable(root: string): { ok: boolean; detail: string } {
+	let candidate = resolve(root);
+	while (true) {
+		try {
+			// lstat detects a broken symlink as an existing but unusable path entry.
+			lstatSync(candidate);
+			return probeWritable(candidate);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT") {
+				return { ok: false, detail: "cannot inspect " + candidate + ": " + (error as Error).message };
+			}
+			const parent = dirname(candidate);
+			if (parent === candidate) return { ok: false, detail: "no existing ancestor of " + root + " can be inspected" };
+			candidate = parent;
+		}
+	}
+}
+
+function probeRunRoot(root: string): { ok: boolean; detail: string } {
+	return existsSync(root) ? probeWritable(root) : probeCreatable(root);
 }
 
 /** The package manifest, and whether the entries it declares still resolve. */
@@ -163,9 +193,15 @@ function checkLauncher(): DoctorCheck {
 
 function checkRunRoot(root: string): DoctorCheck {
 	const exists = existsSync(root);
-	const writable = exists ? probeWritable(root) : undefined;
-	const scan = scanRetention({ root });
-	const size = formatBytes(scan.bytes);
+	const writable = probeRunRoot(root);
+	if (!writable.ok) {
+		return {
+			name: "run root",
+			level: "fail",
+			detail: root + " is not writable: " + writable.detail,
+			hint: "PI_DELEGATE_HOME selects another root",
+		};
+	}
 	if (!exists) {
 		return {
 			name: "run root",
@@ -174,14 +210,8 @@ function checkRunRoot(root: string): DoctorCheck {
 			hint: "it is created with the first delegate_start",
 		};
 	}
-	if (!writable?.ok) {
-		return {
-			name: "run root",
-			level: "fail",
-			detail: root + " is not writable: " + (writable?.detail ?? "unknown reason"),
-			hint: "PI_DELEGATE_HOME selects another root",
-		};
-	}
+	const scan = scanRetention({ root });
+	const size = formatBytes(scan.bytes);
 	return { name: "run root", level: "ok", detail: root + " · " + scan.total + " records · " + size };
 }
 
@@ -319,8 +349,7 @@ export function formatDoctor(report: DoctorReport): string {
  * reads.
  */
 export function startupWarning(root: string = delegateRoot()): string | undefined {
-	if (!existsSync(root)) return undefined;
-	const probe = probeWritable(root);
+	const probe = probeRunRoot(root);
 	if (probe.ok) return undefined;
 	return "delegate: the run-record root " + root + " is not writable (" + probe.detail + "). Delegations will fail; run /delegate doctor.";
 }
