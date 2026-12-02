@@ -223,62 +223,123 @@ function planRemovals(candidates: Candidate[], policy: RetentionPolicy, liveByte
 	return removable;
 }
 
+/** The plan one pass of the policy produces, before anything is deleted. */
+interface Scan {
+	root: string;
+	policy: RetentionPolicy;
+	candidates: Candidate[];
+	live: string[];
+	liveBytes: number;
+	totalBytes: number;
+	removable: Set<string>;
+}
+
 /**
- * Remove expired and surplus run records. Best effort: a directory that cannot
- * be read or removed stays, and the next pass tries again.
+ * Read the record root and compute what the policy would do.
+ *
+ * Shared by the prune and by the report, so "what the next prune removes" and
+ * "what this prune removed" cannot disagree: a caller that only reports is
+ * looking at the same computation the deleting pass runs.
  */
-export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
+function scan(options: PruneOptions): Scan {
 	const now = options.now ?? Date.now();
-	const policy = retentionPolicy();
-	const keepRuns = Math.max(0, options.keepRuns ?? policy.keepRuns);
-	const maxAgeDays = Math.max(0, options.maxAgeDays ?? policy.maxAgeDays);
-	const maxBytes = Math.max(0, options.maxBytes ?? policy.maxBytes);
-	const root = options.root ?? delegateRoot();
-	const result: PruneResult = {
-		scanned: 0,
-		removed: [],
-		live: [],
-		kept: 0,
-		bytesFreed: 0,
-		bytesScanned: 0,
+	const read = retentionPolicy();
+	const policy: RetentionPolicy = {
+		keepRuns: Math.max(0, options.keepRuns ?? read.keepRuns),
+		maxAgeDays: Math.max(0, options.maxAgeDays ?? read.maxAgeDays),
+		maxBytes: Math.max(0, options.maxBytes ?? read.maxBytes),
 	};
+	const root = options.root ?? delegateRoot();
+	const candidates: Candidate[] = [];
+	const live: string[] = [];
+	let liveBytes = 0;
 
 	let names: string[];
 	try {
 		names = readdirSync(root);
 	} catch {
-		return result;
+		return { root, policy, candidates, live, liveBytes: 0, totalBytes: 0, removable: new Set() };
 	}
 
-	const candidates: Candidate[] = [];
-	let liveBytes = 0;
 	for (const name of names) {
 		const record = isRunRecord(root, name);
 		if (!record) continue;
-		result.scanned += 1;
 		const classified = classify(record, name, now, options.isLive);
 		if (classified === "live") {
-			result.live.push(name);
+			live.push(name);
 			// A live record still occupies disk, so it counts toward the total even
 			// though no rule may remove it.
 			liveBytes += recordBytes(record.dir);
 			continue;
 		}
-		result.bytesScanned += classified.bytes;
 		candidates.push(classified);
 	}
-	result.bytesScanned += liveBytes;
 
 	// Oldest first: the age rule, the count cap and the size cap all want that order.
 	candidates.sort((left, right) => right.ageMs - left.ageMs);
-	const removable = planRemovals(candidates, { keepRuns, maxAgeDays, maxBytes }, liveBytes);
+	const removable = planRemovals(candidates, policy, liveBytes);
+	const totalBytes = liveBytes + candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
+	return { root, policy, candidates, live, liveBytes, totalBytes, removable };
+}
 
-	for (const candidate of candidates) {
-		if (!removable.has(candidate.runId)) {
+export interface RetentionScan {
+	/** The record root that was read. */
+	root: string;
+	/** The policy the scan applied. */
+	policy: RetentionPolicy;
+	/** Run records this extension owns. */
+	total: number;
+	/** Run ids that can still produce a verdict, so no rule may remove them. */
+	live: string[];
+	/** Bytes held by every record. */
+	bytes: number;
+	/** Run ids the next prune would remove. */
+	removable: string[];
+	/** Age of the oldest record, or undefined when there is none. */
+	oldestAgeMs?: number;
+}
+
+/**
+ * What the next prune would do, without doing it.
+ *
+ * Retention used to be observable only through its own deletions: a session
+ * learned that a record was old enough by finding it gone. This answers the same
+ * question before the answer is permanent.
+ */
+export function scanRetention(options: PruneOptions = {}): RetentionScan {
+	const plan = scan(options);
+	return {
+		root: plan.root,
+		policy: plan.policy,
+		total: plan.candidates.length + plan.live.length,
+		live: plan.live,
+		bytes: plan.totalBytes,
+		removable: plan.candidates.filter((candidate) => plan.removable.has(candidate.runId)).map((candidate) => candidate.runId),
+		// Candidates are ordered oldest first, so the head is the oldest.
+		oldestAgeMs: plan.candidates[0]?.ageMs,
+	};
+}
+
+/**
+ * Remove expired and surplus run records. Best effort: a directory that cannot
+ * be read or removed stays, and the next pass tries again.
+ */
+export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
+	const plan = scan(options);
+	const result: PruneResult = {
+		scanned: plan.candidates.length + plan.live.length,
+		removed: [],
+		live: plan.live,
+		kept: 0,
+		bytesFreed: 0,
+		bytesScanned: plan.totalBytes,
+	};
+	for (const candidate of plan.candidates) {
+		if (!plan.removable.has(candidate.runId)) {
 			result.kept += 1;
 			continue;
 		}
-		if (!releaseWorktree(root, candidate.dir)) {
+		if (!releaseWorktree(plan.root, candidate.dir)) {
 			result.kept += 1;
 			continue;
 		}

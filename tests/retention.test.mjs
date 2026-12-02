@@ -22,6 +22,7 @@ import {
 	MIN_AGE_MS,
 	pruneRunRecords,
 	retentionPolicy,
+	scanRetention,
 } from "../src/retention.ts";
 import { createWorktree, gitAvailable } from "../src/worktree.ts";
 import { delegateEnv, tempDir } from "./support.mjs";
@@ -74,6 +75,37 @@ test("retention: a record older than the window is removed", (t) => {
 	assert.deepEqual(result.removed.sort(), ["dl_edge_0002", "dl_old_0001"]);
 	assert.equal(existsSync(join(root, "dl_recent_0003")), true, "a fresh record stays");
 	assert.equal(result.kept, 1);
+});
+
+test("retention: the scan reports the plan and removes nothing", (t) => {
+	const root = tempDir(t, "delegate-retention-scan");
+	makeRecord(root, "dl_scan_0001", { ageMs: 30 * DAY });
+	makeRecord(root, "dl_scan_0002", { ageMs: 1 * DAY });
+	makeRecord(root, "dl_scan_0003", { ageMs: 90 * DAY, sealed: false, identity: processIdentity(process.pid) });
+
+	const scan = scanRetention({ root, maxAgeDays: 7, keepRuns: 100 });
+	assert.deepEqual(scan.removable, ["dl_scan_0001"], "one record is past the age window");
+	assert.deepEqual(scan.live, ["dl_scan_0003"], "and a live record is never a candidate");
+	assert.equal(scan.total, 3);
+	assert.equal(scan.policy.maxAgeDays, 7, "the scan reports the policy it applied");
+	assert.ok(scan.bytes > 0);
+	assert.ok(scan.oldestAgeMs >= 30 * DAY, "the age the rules read is reported");
+	for (const name of ["dl_scan_0001", "dl_scan_0002", "dl_scan_0003"]) {
+		assert.equal(existsSync(join(root, name)), true, "a scan deletes nothing");
+	}
+
+	// The plan is the same computation the prune runs, so the two agree.
+	const pruned = pruneRunRecords({ root, maxAgeDays: 7, keepRuns: 100 });
+	assert.deepEqual(pruned.removed, scan.removable);
+});
+
+test("retention: a root that does not exist scans as empty instead of throwing", (t) => {
+	const root = join(tempDir(t, "delegate-retention-none"), "no-such-root");
+	const scan = scanRetention({ root, maxAgeDays: 7, keepRuns: 10 });
+	assert.equal(scan.total, 0);
+	assert.deepEqual(scan.removable, []);
+	assert.equal(scan.bytes, 0);
+	assert.equal(scan.oldestAgeMs, undefined);
 });
 
 test("retention: the count cap keeps the newest records", (t) => {
