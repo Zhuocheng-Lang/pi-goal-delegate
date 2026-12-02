@@ -4,7 +4,7 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-02
+## [0.3.1] - 2026-12-02
 
 The tool surface and the waiting model changed. A caller that passed `wait` or
 `inlineSettleMs`, or called `delegate_list`, needs one edit; everything else
@@ -44,6 +44,10 @@ keeps working.
 
 ### Fixed
 
+- **Trusted publishing uses a capable npm CLI.** The release job installs npm
+  11 before publishing. Node 22's bundled npm 10 required an interactive login
+  instead of exchanging GitHub's OIDC token, so the first tag stopped at
+  `ENEEDAUTH` before any package version was published.
 - **A settle is claimed only by an active caller.** `delegate_start` and
   `delegate_status` leave every settle that races an abort on the completion
   channel. A `codemode` hard deadline can discard a nested return value even
@@ -87,7 +91,7 @@ keeps working.
   hoisting, the inline default, the `goal_wait` text, and the `onProgress`
   contract.
 
-[0.3.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.0
+[0.3.1]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.1
 
 ## [0.2.0] - 2026-12-01
 

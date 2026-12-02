@@ -33,6 +33,14 @@ jobs:
           node-version: "22"
           cache: pnpm
 
+      # Trusted publishing requires npm 11.5.1 or newer. Node 22 still
+      # ships npm 10, which falls back to a login and fails with ENEEDAUTH
+      # before it asks GitHub for the OIDC token granted above.
+      - name: Install npm with trusted publishing support
+        run: |
+          npm install --global npm@11
+          npm --version
+
       - name: Install
         run: pnpm install --frozen-lockfile
 
