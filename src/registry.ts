@@ -23,6 +23,7 @@ import {
 	isFailure,
 	isTerminal,
 	MAX_MAX_LIVE,
+	MAX_WAIT_MS,
 	shortGoal,
 	type ContainmentVerdict,
 	type RunProgress,
@@ -101,6 +102,8 @@ export interface StartOptions {
 	scope?: "session" | "workspace";
 	isolated?: boolean;
 	inlineSettleMs?: number;
+	/** Aborts only the inline wait; the admitted run continues in the background. */
+	signal?: AbortSignal;
 	/** A command the parent runs to prove a `complete` verdict. */
 	verify?: { command: string };
 	/** A run id or child session to continue instead of starting cold. */
@@ -113,7 +116,7 @@ export interface StartOptions {
 	/** Maximum absolute delegation depth for the new run tree. */
 	maxDepth?: number;
 	/** TUI hook: called when live progress changes. */
-	onProgress?: (progress: RunProgress, status: RunStatus) => void;
+	onProgress?: (progress: RunProgress, status: RunStatus, runId: string) => void;
 }
 
 export interface AwaitOptions {
@@ -121,6 +124,13 @@ export interface AwaitOptions {
 	mode?: "all" | "any";
 	waitMs?: number;
 	signal?: AbortSignal;
+	/**
+	 * Whether this call reports the settles it returns.
+	 *
+	 * Reporting a settle and announcing it are one event or the other, never
+	 * both, so the caller that is told is the caller that claims. Default true.
+	 */
+	claim?: boolean;
 }
 
 export interface AwaitResult {
@@ -162,7 +172,6 @@ function combineContainment(outcomes: readonly RunOutcome[]): ContainmentVerdict
 
 const DELIVERY_WINDOW_MS = 150;
 const DEFAULT_WAIT_MS = 30_000;
-const MAX_WAIT_MS = 50_000;
 /** Retention runs at most this often, so a burst of settles is one scan. */
 const PRUNE_INTERVAL_MS = 5 * 60_000;
 
@@ -379,9 +388,10 @@ export class RunRegistry {
 			sessionId: this.host.sessionId,
 			isolated: options.isolated,
 			inlineSettleMs: options.inlineSettleMs,
+			signal: options.signal,
 			parentActiveTools: this.host.activeTools,
-			onProgress: (progress, status) => {
-				onProgress?.(progress, status);
+			onProgress: (progress, status, runId) => {
+				onProgress?.(progress, status, runId);
 			},
 			onSettle: (outcome) => this.onSettle(outcome),
 			onAdmitted: (handle) => {
@@ -396,7 +406,10 @@ export class RunRegistry {
 		};
 		const handle = await startRun(request);
 		this.handles.set(handle.runId, handle);
-		if (handle.outcome?.settledInline) this.consume([handle.runId]);
+		// A settle this call returns is a settle this call reported: consuming on
+		// the outcome rather than on `settledInline` also covers the run that
+		// settled while the caller was aborting the wait.
+		if (handle.outcome) this.consume([handle.runId]);
 		this.release([handle.runId]);
 		return handle;
 	}
@@ -635,7 +648,7 @@ export class RunRegistry {
 				"",
 				...lines,
 				"",
-				`Call delegate_await({ runIds: [${runIds.map((runId) => JSON.stringify(runId)).join(", ")}] }) for the full outcome, or read the run record under ${delegateRoot()}.`,
+				`Call delegate_status({ runIds: [${runIds.map((runId) => JSON.stringify(runId)).join(", ")}] }) for the full outcome, or read the run record under ${delegateRoot()}.`,
 			].join("\n");
 		}
 		const summary = pending.map((outcome) => `${outcome.runId}:${outcome.status}`).join(", ");
@@ -699,6 +712,13 @@ export class RunRegistry {
 		}
 	}
 
+	/** The run ids that are still live, in start order. */
+	liveIds(): string[] {
+		return this.list()
+			.filter((handle) => !isTerminal(handle.status))
+			.map((handle) => handle.runId);
+	}
+
 	/**
 	 * Wait for runs, bounded by waitMs. A wait never cancels a run.
 	 *
@@ -743,7 +763,10 @@ export class RunRegistry {
 				const handle = this.handles.get(id);
 				if (handle) stillRunning.push(liveOutcome(handle));
 			}
-			if (!options.signal?.aborted) this.consume(settledIds);
+			// Consume exactly what this call returns: an outcome the caller was handed
+			// must not also arrive as a message, and an outcome it was not handed
+			// must still be delivered. An abort before the settle returns none.
+			if (options.claim !== false) this.consume(settledIds);
 			const result: AwaitResult = {
 				settled: mode === "any" ? outcomes.length > 0 : outcomes.length === known.length,
 				timedOutWaiting,
@@ -753,7 +776,7 @@ export class RunRegistry {
 			};
 			if (expired) {
 				result.note =
-					"The wait ended at waitMs; nothing was cancelled. A delegation takes minutes: end the turn and let the completion message wake you, or wait again.";
+					"The wait ended at waitMs; nothing was cancelled. Call delegate_status again with a larger waitMs (and a codemode timeout_ms above it), or yield the turn (via goal_wait if Goal mode is active) so the delegate-completion message wakes you.";
 			} else if (aborted) {
 				result.note = "The wait was cancelled; the delegation itself is untouched and still running.";
 			}

@@ -15,15 +15,19 @@
 import { Value } from "typebox/value";
 
 /**
- * A local JSON pointer inside the schema document, or undefined when it misses.
+ * Whether a local JSON pointer inside the schema document resolves.
+ *
+ * The answer is a boolean because that is the only question the audit asks. The
+ * value a pointer names is a schema fragment of no fixed type, and handing it
+ * back would invite callers to interpret a document nothing has validated.
  *
  * The fragment of `#/a/b` is `/a/b`, not `a/b`: the leading slash is part of
  * the pointer, and treating the fragment as the pointer resolves every ref to
  * the empty top-level key.
  */
-function pointer(schema: unknown, fragment: string): unknown {
-	if (fragment === "") return schema;
-	if (!fragment.startsWith("/")) return undefined;
+function resolves(schema: unknown, fragment: string): boolean {
+	if (fragment === "") return true;
+	if (!fragment.startsWith("/")) return false;
 	let cursor: unknown = schema;
 	for (const token of fragment.slice(1).split("/")) {
 		let key: string;
@@ -32,17 +36,17 @@ function pointer(schema: unknown, fragment: string): unknown {
 		} catch {
 			// A malformed percent escape names no member of any document. It is an
 			// unresolved pointer, not a crash inside the caller's argument check.
-			return undefined;
+			return false;
 		}
-		if (typeof cursor !== "object" || cursor === null) return undefined;
+		if (typeof cursor !== "object" || cursor === null) return false;
 		// Own properties only. A plain index read resolves `#/toString` through the
 		// prototype chain, so the audit admitted a schema the validator rejects for
 		// every value - the exact trap this audit exists to refuse.
-		if (!Object.hasOwn(cursor, key)) return undefined;
+		if (!Object.hasOwn(cursor, key)) return false;
 		cursor = (cursor as Record<string, unknown>)[key];
-		if (cursor === undefined) return undefined;
+		if (cursor === undefined) return false;
 	}
-	return cursor;
+	return true;
 }
 
 /** `$ref` values this package cannot resolve, split by the reason. */
@@ -74,7 +78,7 @@ function auditRefs(schema: unknown): RefAudit {
 				// `#` is the whole document; `#name` is an anchor, not a pointer, and
 				// is left to the validator rather than judged here.
 				const fragment = value.slice(1);
-				if (fragment !== "" && fragment.startsWith("/") && pointer(schema, fragment) === undefined) dangling.add(value);
+				if (fragment !== "" && fragment.startsWith("/") && !resolves(schema, fragment)) dangling.add(value);
 				continue;
 			}
 			visit(value);
@@ -119,9 +123,16 @@ export function auditResultSchema(schema: Record<string, unknown>): string | und
  * own error list, so the repair is one call away instead of a guess.
  */
 export function describeSchemaErrors(schema: Record<string, unknown>, value: unknown, limit = 4): string {
-	let errors: Array<{ instancePath?: string; message?: string }>;
+	interface SchemaError {
+		instancePath?: string;
+		message?: string;
+	}
+	let errors: SchemaError[];
 	try {
-		errors = Value.Errors(schema as never, value) as unknown as Array<{ instancePath?: string; message?: string }>;
+		// SAFETY: the validator returns records described by its own public type;
+		// this function reads exactly two documented fields from each of them, and
+		// nothing else about the record is part of the contract here.
+		errors = Value.Errors(schema as never, value) as unknown as SchemaError[];
 	} catch (error) {
 		return `The schema itself could not be evaluated: ${String(error).slice(0, 300)}`;
 	}

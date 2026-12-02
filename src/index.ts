@@ -1,11 +1,10 @@
 /**
- * delegate - bounded cognitive delegation with a verification contract.
+ * delegate - one goal, one fresh child agent, one verified outcome.
  *
- * Six primitives on the same seam pi-async-shell uses:
+ * Four primitives on the same seam pi-async-shell uses:
  *
- *   delegate_start   admit a child and return a handle (about one second)
- *   delegate_list    what is running, and how each run ended
- *   delegate_await   narrow the wait for this tool call (<= 50s, never cancels)
+ *   delegate_start   run one goal in a child and return its verified outcome
+ *   delegate_status  list this session's runs, or wait for named ones
  *   delegate_send    hand a running child one message, read at its next turn
  *   delegate_cancel  ladder + containment verdict
  *   (child side)     delegate_complete, delegate_blocked
@@ -14,9 +13,17 @@
  * extension owns the contract with the child: what goal, what evidence, what
  * budget, and how it ends. It supervises no other process.
  *
+ * The wait is inline by default. Every recorded delegation ran longer than a
+ * minute, so a bounded wait in tens of seconds could never report a result and
+ * pushed callers into cross-turn polling; under pi-goal that polling was a live
+ * continuation loop. `wait: false` still returns a handle in about a second for
+ * a caller that has other work to do, and the detached supervisor means an
+ * interrupted wait never interrupts the child.
+ *
  * Layout:
  *   index.ts      tool and command registration (discovered by Pi)
  *   command.ts    /delegate for the TUI
+ *   doctor.ts     the installation and health self-check
  *   registry.ts   handles, claims, coalesced completion, admission gate, /reload handoff
  *   run.ts        admission, live tail, cancellation ladder, sealed outcome
  *   spawn.ts      run directory layout, child argv, detached supervisor spawn
@@ -27,7 +34,7 @@
  *   verify.ts     the parent's own check on a completion claim
  *   worktree.ts   a checkout of its own for a child that asks for one
  *   contract.ts   statuses, budgets, breakers, prompt text shared by both sides
- *   retention.ts  reclaim run records by age, count and bytes
+ *   retention.ts  reclaim run records by age, count and bytes, and report the plan
  *
  * Artifacts per run: <agentDir>/delegate/<runId>/{spec,meta,state,result,outcome}.json
  *                   plus child.jsonl, control.jsonl, child.log, inbox.jsonl, owner.lock,
@@ -48,97 +55,133 @@ import {
 	MAX_MAX_DEPTH,
 	MAX_MAX_TURNS,
 	MAX_TIMEOUT_MINUTES,
+	MAX_WAIT_MS,
 	SPEC_ENV,
 	type RunSpec,
 } from "./contract.ts";
+import { runDoctor, startupWarning, type DoctorReport } from "./doctor.ts";
 import {
 	acquireRegistry,
 	discardHandoff,
 	forgetRegistry,
 	maxCostUsd,
+	maxLive,
 	publishHandoff,
 	type RegistryHost,
 } from "./registry.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle, type RunOutcome } from "./run.ts";
+import { scanRetention } from "./retention.ts";
 import { auditResultSchema } from "./result-schema.ts";
-import { readJson } from "./spawn.ts";
+import { delegateRoot, readJson } from "./spawn.ts";
 import { gitAvailable } from "./worktree.ts";
 
 const STATUS_KEY = "delegate";
-const DEFAULT_INLINE_SETTLE_MS = 1000;
-const MAX_INLINE_SETTLE_MS = 10_000;
 
-const usageSchema = Type.Object({
-	input: Type.Number(),
-	output: Type.Number(),
-	cacheRead: Type.Number(),
-	cacheWrite: Type.Number(),
-	totalTokens: Type.Number(),
-	cost: Type.Number(),
-});
+/**
+ * The knobs that are not worth the decision surface of a top-level parameter.
+ *
+ * They all exist, they all matter to somebody, and none of them changes the
+ * answer to "should I delegate". One optional object keeps the primary call at
+ * seven inputs while keeping every capability.
+ */
+const OPTION_KEYS = [
+	"cwd",
+	"isolated",
+	"maxCostUsd",
+	"maxDepth",
+	"maxTurns",
+	"model",
+	"resultSchema",
+	"resumeFrom",
+	"scope",
+	"timeoutMinutes",
+	"tools",
+] as const;
 
-const verificationSchema = Type.Object({
-	command: Type.String(),
-	exitCode: Type.Union([Type.Number(), Type.Null()]),
-	signal: Type.Union([Type.String(), Type.Null()]),
-	output: Type.String(),
-	durationMs: Type.Number(),
-	timedOut: Type.Boolean(),
-});
+interface StartOptionsInput {
+	maxTurns?: number;
+	timeoutMinutes?: number;
+	maxCostUsd?: number;
+	maxDepth?: number;
+	model?: string;
+	tools?: string;
+	cwd?: string;
+	scope?: string;
+	isolated?: boolean;
+	resumeFrom?: string;
+	resultSchema?: Record<string, unknown>;
+}
 
-const worktreeSchema = Type.Object({
-	path: Type.String(),
-	branch: Type.String(),
-	repo: Type.String(),
-	base: Type.Optional(Type.String()),
-});
+interface StartParameters {
+	goal: string;
+	doneWhen?: string;
+	verify?: string;
+	context?: string;
+	wait?: boolean;
+	worktree?: boolean;
+	options?: StartOptionsInput;
+}
 
-const integrationSchema = Type.Object({
-	base: Type.Optional(Type.String()),
-	head: Type.String(),
-	clean: Type.Boolean(),
-	status: Type.String(),
-	diffStat: Type.String(),
-	patchPath: Type.Optional(Type.String()),
-	applyCommand: Type.Optional(Type.String()),
-	checkCommand: Type.Optional(Type.String()),
-	applyCheck: Type.Optional(Type.Object({ ok: Type.Boolean(), output: Type.String() })),
-	error: Type.Optional(Type.String()),
-});
+/**
+ * Lift a known option written at the top level into `options`.
+ *
+ * A model that has just been told about `timeoutMinutes` will sometimes put it
+ * beside `goal` rather than inside the bag. That is a near miss, not a mistake
+ * worth a failed call: the declared location wins on a conflict, and everything
+ * else moves. The input is never mutated, and an input with nothing to lift is
+ * returned as it came in, which is the common case.
+ */
+export type StartArguments = Record<string, unknown>;
 
-const outcomeSchema = Type.Object({
+export function normalizeStartArguments(raw: unknown): StartArguments {
+	// The boundary narrows, once: everything past this point is a plain record
+	// whose known keys are read by the handler, and an argument list that is not
+	// a record becomes an empty one, which fails the missing-goal check.
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const input = raw as StartArguments;
+	const declared = input.options;
+	const nested: Record<string, unknown> =
+		declared && typeof declared === "object" && !Array.isArray(declared) ? { ...(declared as Record<string, unknown>) } : {};
+	let lifted = false;
+	for (const key of OPTION_KEYS) {
+		const given = input[key];
+		if (given === undefined) continue;
+		if (nested[key] === undefined) nested[key] = given;
+		lifted = true;
+	}
+	if (!lifted) return input;
+	const copy: StartArguments = { ...input };
+	for (const key of OPTION_KEYS) delete copy[key];
+	copy.options = nested;
+	return copy;
+}
+
+/**
+ * The declared shape of one run, as a codemode caller branches on it.
+ *
+ * A projection, not a transcription: the outcome carries more fields than this
+ * (usage, containment, the worktree integration record), and they are documented
+ * in the README. Declaring all of them in three tools cost more context than the
+ * whole rest of the surface.
+ */
+const runSchema = Type.Object({
 	runId: Type.String(),
-	runDir: Type.String(),
-	goal: Type.String(),
 	status: Type.String(),
+	verified: Type.Union([Type.Boolean(), Type.Literal("not-run")]),
 	turns: Type.Number(),
 	maxTurns: Type.Number(),
-	toolCalls: Type.Number(),
-	durationMs: Type.Number(),
-	summary: Type.String(),
-	evidence: Type.Optional(Type.String()),
-	needs: Type.Optional(Type.String()),
-	result: Type.Optional(Type.Any()),
-	childVerification: Type.Optional(verificationSchema),
-	resumedFrom: Type.Optional(Type.String()),
-	verified: Type.Union([Type.Boolean(), Type.Literal("not-run")]),
-	verification: Type.Optional(verificationSchema),
-	sessionFile: Type.Optional(Type.String()),
-	resumeSession: Type.Optional(Type.String()),
-	model: Type.Optional(Type.String()),
-	modelSource: Type.String(),
-	usage: usageSchema,
-	exitCode: Type.Union([Type.Number(), Type.Null()]),
-	signal: Type.Union([Type.String(), Type.Null()]),
-	containment: Type.String(),
-	containmentVerdict: Type.Optional(Type.String()),
-	leakedPids: Type.Optional(Type.Array(Type.Number())),
-	logCapReached: Type.Optional(Type.Boolean()),
 	settledInline: Type.Optional(Type.Boolean()),
-	worktree: Type.Optional(worktreeSchema),
-	integration: Type.Optional(integrationSchema),
+	result: Type.Optional(Type.Any()),
 	error: Type.Optional(Type.String()),
+});
+
+const listRowSchema = Type.Object({
+	runId: Type.String(),
+	status: Type.String(),
+	verified: Type.String(),
+	turns: Type.Number(),
+	goal: Type.String(),
 });
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -152,7 +195,45 @@ function asJson(value: unknown): Json {
 }
 
 function modelLabel(ctx: ExtensionContext): string | undefined {
-	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+	return ctx.model ? ctx.model.provider + "/" + ctx.model.id : undefined;
+}
+
+/**
+ * The active pi-goal contract's id, when Goal mode is running.
+ *
+ * Under an active /goal, ending a turn without `goal_wait` starts automatic
+ * continuation while the child is still working. Knowing the id lets a handle
+ * that comes back name the exact call that pauses Goal mode instead of
+ * describing the problem.
+ */
+function activeGoalId(ctx: ExtensionContext): string | undefined {
+	try {
+		const entries = ctx.sessionManager?.getBranch?.() ?? ctx.sessionManager?.getEntries?.() ?? [];
+		for (let index = entries.length - 1; index >= 0; index -= 1) {
+			const entry = entries[index] as
+				| {
+						type?: string;
+						customType?: string;
+						data?: { goal?: { id?: unknown; status?: unknown } };
+						details?: { state?: unknown; goalId?: unknown };
+				  }
+				| undefined;
+			if (!entry || typeof entry !== "object") continue;
+			if (entry.type === "custom" && entry.customType === "goal-state") {
+				const goal = entry.data?.goal;
+				if (!goal || typeof goal !== "object") return undefined;
+				return goal.status === "active" && typeof goal.id === "string" && goal.id ? goal.id : undefined;
+			}
+			if (entry.type === "custom_message" && entry.customType === "goal-contract") {
+				return entry.details?.state === "active" && typeof entry.details.goalId === "string" && entry.details.goalId
+					? entry.details.goalId
+					: undefined;
+			}
+		}
+	} catch {
+		// Session projection is optional in minimal test harnesses.
+	}
+	return undefined;
 }
 
 /** A uniform shape for a run that may still be live. */
@@ -183,12 +264,67 @@ function view(handle: RunHandle): RunOutcome {
 export function containmentLine(verdict: string | undefined, leaked: number[] | undefined): string {
 	if (verdict === "gone") return "Containment: verified gone. No process from the run survived.";
 	if (verdict === "leaked") {
-		return `Containment: LEAKED. ${leaked?.length ?? 0} process(es) survived the fence: ${(leaked ?? []).join(", ")}`;
+		return "Containment: LEAKED. " + (leaked?.length ?? 0) + " process(es) survived the fence: " + (leaked ?? []).join(", ");
 	}
 	if (verdict === "unproven") {
 		return "Containment: UNPROVEN. This platform exposes no process table, so absence could not be proven. Do not report the tree as gone.";
 	}
 	return "Containment: not measured (nothing was cancelled).";
+}
+
+/** One compact row, for the listing view. */
+interface RunRow {
+	runId: string;
+	status: string;
+	verified: string;
+	turns: number;
+	maxTurns: number;
+	durationMs: number;
+	goal: string;
+}
+
+/** The listing a status call with no run ids reports. Claims nothing. */
+function describeSession(registry: RunRegistry): { lines: string[]; rows: RunRow[]; total: number; live: number } {
+	const total = registry.list().length;
+	const live = registry.liveIds().length;
+	const rows = registry.list().map(rowOf);
+	const lines = registry.lines();
+	if (lines.length > 0) return { lines, rows, total, live };
+	const records = scanRetention({ root: delegateRoot() }).total;
+	const spend = maxCostUsd();
+	lines.push(
+		"No delegations in this session.",
+		"Run root: " + delegateRoot() + " · " + records + " record(s) on disk",
+		"Limits: max live " + maxLive() + " · spend cap " + (spend > 0 ? "$" + spend : "off"),
+	);
+	return { lines, rows, total, live };
+}
+
+function rowOf(handle: RunHandle): RunRow {
+	const outcome = handle.outcome;
+	return {
+		runId: handle.runId,
+		status: outcome?.status ?? handle.status,
+		verified: String(outcome?.verified ?? "not-run"),
+		turns: outcome?.turns ?? handle.progress.turns,
+		maxTurns: handle.maxTurns,
+		durationMs: outcome?.durationMs ?? Date.now() - handle.startedAt,
+		goal: handle.goal,
+	};
+}
+
+/**
+ * The run ids a status call names.
+ *
+ * No ids is the listing case and names nothing; `"all"` means every run that is
+ * live right now, because waiting for a run that already settled is a read, not
+ * a wait.
+ */
+function namedRuns(registry: RunRegistry, requested: string | string[] | undefined): string[] {
+	if (requested === "all") return registry.liveIds();
+	if (Array.isArray(requested)) return requested;
+	if (requested) return [requested];
+	return [];
 }
 
 export default function delegateExtension(pi: ExtensionAPI) {
@@ -249,130 +385,80 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_start",
 		label: "Delegate Goal",
 		description:
-			"Admit one self-contained goal into a fresh Pi child process and return a handle in about a second. The child runs asynchronously without this session's conversation history. When the child settles, a delegate-completion message wakes this session.",
-		promptSnippet: "Delegate a self-contained goal to a fresh child agent without blocking the turn",
+			"Run one goal in a fresh child Pi process and return its verified outcome. Use it for two or more independent workstreams, a long exploration or build loop that would flood this context, or a mechanical job on a cheaper model. Waits inline by default; wait: false returns a handle in about a second.",
+		promptSnippet: "Run a goal in a fresh child agent and get the verified outcome back",
 		promptGuidelines: [
-			"When a goal is self-contained and needs multi-turn work in a clean context, call delegate_start. Keep one-shot questions inline.",
-			"After delegate_start returns a live handle, end the turn and let the delegate-completion message resume the conversation.",
-			"Pass a falsifiable doneWhen and limit context to facts the child cannot discover from the repository.",
-			"Pass verify with the exact command that proves the goal: it gates child completion, and the parent independently re-runs it with the same dropped-environment policy.",
-			"Pass resultSchema when a codemode orchestrator needs delegate_complete to return a validated structured result.",
-			"Nested delegation is off by default. Set maxDepth (0-3) explicitly; children cannot raise depth, cost, or deadline limits.",
-			"When the child needs a cheaper model or a different provider, pass model explicitly.",
-			"At most PI_DELEGATE_MAX_LIVE delegations run at once (default 4). A start over the limit is refused with the live runs listed.",
+			"Delegate when a task splits into two or more independent workstreams, or when a loop would take more than about fifteen tool calls here.",
+			"Fan out in one codemode script with Promise.all, and raise that script's timeout_ms above the runs: the default wait is the run's own budget.",
+			"Pass verify with the command that proves the goal, worktree: true when parallel children edit tracked files, and model for mechanical work.",
+			"wait: false returns a handle: end the turn for the delegate-completion message, or under /goal call goal_wait with the goal_id the result prints.",
 		],
 		parameters: Type.Object({
-			goal: Type.String({ description: "One self-contained objective. The child receives only goal, doneWhen, and context." }),
-			doneWhen: Type.Optional(
+			goal: Type.String({ description: "One objective, stated so it stands without this conversation." }),
+			doneWhen: Type.Optional(Type.String({ description: "A command exits 0, a test passes, a file has specific content." })),
+			verify: Type.Optional(
 				Type.String({
-					description: "Verifiable completion criteria: a command exits 0, a test passes, or a file exists with specific content.",
+					description: "Command that gates delegate_complete in the child, then is re-run by the parent. A failed parent run makes the outcome unverified.",
 				}),
 			),
 			context: Type.Optional(
-				Type.String({
-					maxLength: 4000,
-					description: "Facts the child cannot discover from the repository: prior decisions, paths, constraints, and files to leave unchanged.",
-				}),
+				Type.String({ maxLength: 4000, description: "Only what the child cannot discover: decisions, paths, constraints, files to leave alone." }),
 			),
-			verify: Type.Optional(
-				Type.String({
-					description:
-						"A shell command that gates delegate_complete in the child and is independently re-run by the parent. Failure returns to the child for repair; a final parent failure is unverified.",
-				}),
-			),
-			resultSchema: Type.Optional(
-				Type.Record(Type.String(), Type.Any(), {
-					description: "JSON Schema that the structured `result` argument to delegate_complete must satisfy.",
-				}),
-			),
-			maxTurns: Type.Optional(
-				Type.Integer({
-					minimum: 1,
-					maximum: MAX_MAX_TURNS,
-					description: "Maximum model turns (one assistant response plus its tool calls). Default 150.",
-				}),
-			),
-			timeoutMinutes: Type.Optional(
-				Type.Number({
-					minimum: 1,
-					maximum: MAX_TIMEOUT_MINUTES,
-					description: "Wall-clock limit in minutes. Default 60. Enforced by both parent and child.",
-				}),
-			),
-			maxCostUsd: Type.Optional(
-				Type.Number({
-					minimum: 0,
-					description:
-						"Cumulative spend cap in US dollars for this run, from provider usage cost. It bounds this run, not the whole delegation tree: a child may not exceed its own parent's cap. 0 disables it. Defaults to PI_DELEGATE_MAX_COST_USD.",
-				}),
-			),
-			maxDepth: Type.Optional(
-				Type.Integer({
-					minimum: 0,
-					maximum: MAX_MAX_DEPTH,
-					description: "Maximum absolute delegation depth for this run tree. Default 0 disables nested delegation; maximum 3.",
-				}),
-			),
-			model: Type.Optional(
-				Type.String({ description: "Child model as provider/id. Defaults to the parent session model, passed explicitly with --model." }),
-			),
-			tools: Type.Optional(
-				Type.String({
-					description: "Comma-separated tool allowlist for the child, for example read,bash,edit,write. delegate_complete and delegate_blocked are always kept.",
-				}),
-			),
-			cwd: Type.Optional(Type.String({ description: "Working directory for the child. Defaults to the session directory." })),
-			scope: Type.Optional(
-				Type.String({
-					description: "session (default) reaps the child on session exit and survives /reload. workspace lets the child outlive Pi for re-adoption in the same directory.",
-				}),
-			),
-			isolated: Type.Optional(
+			wait: Type.Optional(
 				Type.Boolean({
-					description:
-						"Start the child without ambient extensions, skills, MCP servers, and context files, keeping only protocol and built-in tools. Default false.",
+					description: "Hold the call until the child settles and return its outcome (default true, capped by timeoutMinutes). false returns a live handle as soon as it is admitted.",
 				}),
 			),
 			worktree: Type.Optional(
-				Type.Boolean({
-					description:
-						"Give the child its own git worktree and branch (delegate/<runId>), so parallel children cannot overwrite each other's files. Requires git. Default false.",
-				}),
+				Type.Boolean({ description: "Give the child its own git worktree and branch, so parallel children cannot overwrite each other. Requires git." }),
 			),
-			resumeFrom: Type.Optional(
-				Type.String({
-					description:
-						"Continue a previous child instead of starting cold: a run id whose child session is reused, or a session file path. Default none.",
-				}),
-			),
-			inlineSettleMs: Type.Optional(
-				Type.Integer({
-					minimum: 0,
-					maximum: MAX_INLINE_SETTLE_MS,
-					description: "Wait up to this many milliseconds for an immediate settle so startup failures surface inline. Default 1000. Expiry cancels nothing.",
+			options: Type.Optional(
+				Type.Object({
+					maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_MAX_TURNS, description: "Model turns. Default 150." })),
+					timeoutMinutes: Type.Optional(
+						Type.Number({ minimum: 1, maximum: MAX_TIMEOUT_MINUTES, description: "Wall-clock cap, and the ceiling on the wait. Default 60." }),
+					),
+					maxCostUsd: Type.Optional(Type.Number({ minimum: 0, description: "Spend cap for this run, in USD. 0 disables it." })),
+					maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_MAX_DEPTH, description: "Delegation-tree depth; 0 disables nested delegation." })),
+					model: Type.Optional(Type.String({ description: "Child model as provider/id. Defaults to this session's model." })),
+					tools: Type.Optional(Type.String({ description: "Child tool allowlist, e.g. read,grep. Protocol tools and codemode are always kept." })),
+					cwd: Type.Optional(Type.String({ description: "Child working directory. Defaults to the session directory." })),
+					scope: Type.Optional(Type.String({ description: "session (default) dies with Pi; workspace outlives Pi and is re-adopted." })),
+					isolated: Type.Optional(Type.Boolean({ description: "Drop ambient extensions, skills, MCP servers, and context files." })),
+					resumeFrom: Type.Optional(Type.String({ description: "Continue a previous run: a run id or a session file. Fresh budget." })),
+					resultSchema: Type.Optional(
+						Type.Record(Type.String(), Type.Any(), { description: "JSON Schema for the structured result delegate_complete must return." }),
+					),
 				}),
 			),
 		}),
-		outputSchema: outcomeSchema,
-		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+		outputSchema: runSchema,
+		prepareArguments: (args: unknown) => normalizeStartArguments(args) as never,
+		async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
+			// SAFETY: Pi validated these arguments against the schema above, and
+			// normalizeStartArguments moved a known option into its declared place.
+			// The one thing the schema cannot promise is a non-empty goal, which the
+			// next check does.
+			const params = normalizeStartArguments(rawParams) as unknown as StartParameters;
+			const options = params.options ?? {};
 			const goal = params.goal?.trim();
 			if (!goal) throw new Error("delegate_start needs a non-empty goal.");
-			if (params.scope && params.scope !== "session" && params.scope !== "workspace") {
+			if (options.scope && options.scope !== "session" && options.scope !== "workspace") {
 				throw new Error("scope must be session or workspace.");
 			}
 			if (params.worktree && !gitAvailable()) {
 				throw new Error("worktree: true needs git on PATH, and git did not run.");
 			}
-			if (params.resultSchema) {
-				const problem = auditResultSchema(params.resultSchema);
+			if (options.resultSchema) {
+				const problem = auditResultSchema(options.resultSchema);
 				if (problem) throw new Error(problem);
 			}
 			const inheritedMaxDepth = parentSpec?.maxDepth ?? DEFAULT_MAX_DEPTH;
-			const requestedMaxDepth = params.maxDepth ?? inheritedMaxDepth;
+			const requestedMaxDepth = options.maxDepth ?? inheritedMaxDepth;
 			if (!Number.isInteger(requestedMaxDepth) || requestedMaxDepth < 0 || requestedMaxDepth > MAX_MAX_DEPTH) {
-				throw new Error(`maxDepth must be an integer from 0 to ${MAX_MAX_DEPTH}.`);
+				throw new Error("maxDepth must be an integer from 0 to " + MAX_MAX_DEPTH + ".");
 			}
-			const spendCap = params.maxCostUsd ?? (parentSpec ? (parentSpec.maxCostUsd ?? 0) : maxCostUsd());
+			const spendCap = options.maxCostUsd ?? (parentSpec ? (parentSpec.maxCostUsd ?? 0) : maxCostUsd());
 			// The attenuation rule lives in contract.ts, so this check and the one
 			// registry.start() runs cannot drift into two different answers.
 			const refusal = attenuationRefusal(
@@ -380,10 +466,16 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				{ maxDepth: requestedMaxDepth, maxCostUsd: spendCap },
 			);
 			if (refusal) throw new Error(refusal);
-			const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
+			const cwd = options.cwd ? resolve(ctx.cwd, options.cwd) : ctx.cwd;
 			const registry = registryFor(ctx);
-			const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
-			const timeoutMinutes = params.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
+			const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
+			const timeoutMinutes = options.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
+			// One knob decides the mode, and the run's own budget decides the ceiling:
+			// a call can never wait longer than the delegation it waits for. A handle
+			// is a handle, so `wait: false` does not hold the call at all: a start
+			// that cannot spawn has already failed synchronously by the time
+			// registry.start() returns.
+			const inlineSettleMs = params.wait === false ? 0 : Math.round(timeoutMinutes * 60_000);
 			const handle = await registry.start({
 				goal,
 				doneWhen: params.doneWhen,
@@ -392,41 +484,65 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				maxTurns,
 				timeoutMinutes,
 				maxCostUsd: spendCap,
-				resultSchema: params.resultSchema,
+				resultSchema: options.resultSchema,
 				maxDepth: requestedMaxDepth,
-				model: params.model,
-				tools: params.tools,
+				model: options.model,
+				tools: options.tools,
 				cwd,
-				scope: params.scope === "workspace" ? "workspace" : "session",
-				isolated: params.isolated,
+				scope: options.scope === "workspace" ? "workspace" : "session",
+				isolated: options.isolated,
 				worktree: params.worktree,
-				resumeFrom: params.resumeFrom,
-				inlineSettleMs: params.inlineSettleMs ?? DEFAULT_INLINE_SETTLE_MS,
-				onProgress: (progress) => {
-					const preview = progress.lastText ? ` · ${progress.lastText.slice(0, 90)}` : "";
+				resumeFrom: options.resumeFrom,
+				inlineSettleMs,
+				signal,
+				// `handle` is not assigned yet when the watch reports its first turn.
+				// The run id comes from the callback, so this closure never reads a
+				// value that start() has not returned.
+				onProgress: (progress, _status, runId) => {
+					const preview = progress.lastText ? " · " + progress.lastText.slice(0, 90) : "";
 					onUpdate?.({
-						content: [{ type: "text", text: `delegate ${progress.turns}/${maxTurns} turns${preview}` }],
-						details: { runId: handle.runId, turns: progress.turns, maxTurns },
+						content: [{ type: "text", text: "delegate " + progress.turns + "/" + maxTurns + " turns" + preview }],
+						details: { runId, turns: progress.turns, maxTurns },
 					});
 					refreshStatus(ctx, registry);
 				},
 			});
 			refreshStatus(ctx, registry);
 			const settled = Boolean(handle.outcome);
-			const text = handle.outcome
-				? formatOutcome(handle.outcome)
-				: [
-						`delegate started · ${handle.runId} · ${handle.model ?? "default model"}`,
-						`Goal: ${goal}`,
-						`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes${params.verify ? `, verified by \`${params.verify}\`` : ""}`,
-						...(handle.resumeSession ? [`Continues session: ${handle.resumeSession}`] : []),
-						"",
-						"The child runs in its own process. End the turn: its completion arrives as a delegate-completion message. To wait inside one tool call, call delegate_await with waitMs up to 50000. To redirect it, call delegate_send.",
-					].join("\n");
+			const goalId = settled ? undefined : activeGoalId(ctx);
+			const awaitHint = 'delegate_status({ runIds: "' + handle.runId + '", waitMs: 600000 })';
+			const nextStep = goalId
+				? "Goal mode (" + goalId + ") is active, so ending this turn continues automatically while the child runs. Either come back with " +
+					awaitHint +
+					' in a script whose timeout_ms covers it, or call goal_wait({ goal_id: "' +
+					goalId +
+					'", reason: "Waiting for delegation ' +
+					handle.runId +
+					'" }) alone to pause Goal mode until the delegate-completion message wakes it.'
+				: "Returning the handle. End the turn and its delegate-completion message wakes you, or call " +
+					awaitHint +
+					" inside a script whose timeout_ms covers it. To redirect it, delegate_send.";
+			if (handle.outcome) {
+				return {
+					content: [{ type: "text" as const, text: formatOutcome(handle.outcome) }],
+					structuredContent: asJson({ ...handle.outcome, settledInline: settled }),
+					details: { runId: handle.runId, status: handle.outcome.status, turns: handle.outcome.turns, maxTurns },
+					isError: isFailure(handle.outcome.status),
+				};
+			}
+			const verifyNote = params.verify ? ", verified by " + params.verify : "";
+			const text = [
+				"delegate started · " + handle.runId + " · " + (handle.model ?? "default model"),
+				"Goal: " + goal,
+				"Budget: " + maxTurns + " turns, " + timeoutMinutes + " minutes" + verifyNote,
+				...(handle.resumeSession ? ["Continues session: " + handle.resumeSession] : []),
+				"",
+				nextStep,
+			].join("\n");
 			const outcome = view(handle);
 			return {
 				content: [{ type: "text" as const, text }],
-				structuredContent: asJson({ ...outcome, settledInline: settled }),
+				structuredContent: asJson({ ...outcome, settledInline: false }),
 				details: { runId: handle.runId, status: outcome.status, turns: outcome.turns, maxTurns },
 				isError: isFailure(outcome.status),
 			};
@@ -434,121 +550,118 @@ export default function delegateExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "delegate_list",
-		label: "List Delegations",
+		name: "delegate_status",
+		label: "Delegations",
 		description:
-			"List every delegation this session knows about, live or settled, with status, turns, cost, and how a completion was verified. Reading a run's state does not claim or cancel it.",
-		promptSnippet: "List delegations in this session without waiting on them",
+			"List this session's delegations, or wait for named runs to settle and read their outcomes. Naming run ids claims the settles this call reports, so they are not announced again; a call with no runIds is a read that claims nothing and cancels nothing.",
+		promptSnippet: "List or wait for delegated runs without cancelling them",
 		promptGuidelines: [
-			"Call delegate_list to see what is already running before starting more work, and to recover a run id without waiting.",
-			"A listed run is not consumed: unlike delegate_await, listing never claims the completion message.",
+			'Pass runIds (or "all") with waitMs to collect background runs; omit runIds to list what exists and claim nothing.',
+			"waitMs never cancels a run and is capped at four hours: raise the codemode script's timeout_ms above it.",
 		],
 		parameters: Type.Object({
-			includeSettled: Type.Optional(
-				Type.Boolean({ description: "Include runs that already settled. Default true." }),
-			),
-		}),
-		outputSchema: Type.Object({
-			runs: Type.Array(
-				Type.Object({
-					runId: Type.String(),
-					status: Type.String(),
-					scope: Type.String(),
-					turns: Type.Number(),
-					maxTurns: Type.Number(),
-					durationMs: Type.Number(),
-					goal: Type.String(),
-					verified: Type.String(),
-					resumeSession: Type.Optional(Type.String()),
-					worktree: Type.Optional(Type.String()),
+			runIds: Type.Optional(
+				Type.Union([Type.String(), Type.Array(Type.String())], {
+					description: 'One run id, an array, or "all" for every live run. Omit to list this session.',
 				}),
 			),
+			mode: Type.Optional(Type.String({ description: "all (default) waits for every named run; any returns at the first settle." })),
+			waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: "0 is a snapshot (default). Above 0, wait up to this many ms." })),
+		}),
+		outputSchema: Type.Object({
+			total: Type.Number(),
 			live: Type.Number(),
-			note: Type.Optional(Type.String()),
-		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const registry = registryFor(ctx);
-			const includeSettled = params.includeSettled ?? true;
-			const handles = registry.list().filter((handle) => includeSettled || !handle.outcome);
-			refreshStatus(ctx, registry);
-			const runs = handles.map((handle) => {
-				const outcome = handle.outcome;
-				return {
-					runId: handle.runId,
-					status: outcome?.status ?? handle.status,
-					scope: handle.scope,
-					turns: outcome?.turns ?? handle.progress.turns,
-					maxTurns: handle.maxTurns,
-					durationMs: outcome?.durationMs ?? Date.now() - handle.startedAt,
-					goal: handle.goal,
-					verified: String(outcome?.verified ?? "not-run"),
-					resumeSession: outcome?.sessionFile ?? handle.resumeSession,
-					worktree: outcome?.worktree?.path,
-				};
-			});
-			const live = registry.runningCount;
-			const lines = registry.lines();
-			const text =
-				lines.length === 0
-					? "No delegations in this session."
-					: [`${live} live · ${lines.length} total`, "", ...lines].join("\n");
-			return {
-				content: [{ type: "text" as const, text }],
-				structuredContent: asJson({ runs, live }),
-				details: { live, total: lines.length },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "delegate_await",
-		label: "Await Delegations",
-		description:
-			"Wait up to waitMs (max 50000) for one or more delegations to settle, or pass waitMs 0 for a point-in-time snapshot. Expiry never cancels the child. A settle reported here is claimed and will not trigger a duplicate delegate-completion message.",
-		promptSnippet: "Wait briefly for delegated goals, or snapshot their state",
-		promptGuidelines: [
-			"Call delegate_await only when the next action in the same turn depends on the result. For multi-minute runs, end the turn instead.",
-			"Pass waitMs 0 to snapshot live progress without blocking.",
-		],
-		parameters: Type.Object({
-			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: "One run id or an array of run ids." }),
-			mode: Type.Optional(Type.String({ description: "all (default) waits for every run, any returns when one settles." })),
-			waitMs: Type.Optional(
-				Type.Integer({
-					minimum: 0,
-					maximum: 50000,
-					description: "Bounded wait in milliseconds. Default 30000. Expiry cancels nothing.",
-				}),
-			),
-		}),
-		outputSchema: Type.Object({
 			settled: Type.Boolean(),
 			timedOutWaiting: Type.Boolean(),
-			outcomes: Type.Array(outcomeSchema),
-			stillRunning: Type.Array(outcomeSchema),
+			outcomes: Type.Array(runSchema),
+			stillRunning: Type.Array(runSchema),
+			runs: Type.Array(listRowSchema),
 			unknown: Type.Array(Type.String()),
 			note: Type.Optional(Type.String()),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const registry = registryFor(ctx);
-			const runIds = Array.isArray(params.runIds) ? params.runIds : [params.runIds];
-			const mode = params.mode === "any" ? "any" : "all";
-			const result = await registry.awaitRuns({ runIds, mode, waitMs: params.waitMs, signal });
+			const requested = params.runIds;
+			const all = requested === "all";
+			const named = namedRuns(registry, requested);
+			const total = registry.list().length;
 			refreshStatus(ctx, registry);
+
+			// No run ids is a listing. Reporting a settle and announcing it are one
+			// event or the other, never both, so a read claims nothing.
+			if (!all && named.length === 0) {
+				const listing = describeSession(registry);
+				const lines = [...listing.lines];
+				if ((params.waitMs ?? 0) > 0) {
+					lines.push('waitMs was ignored: pass runIds or "all" to wait for something.');
+				}
+				return {
+					content: [{ type: "text" as const, text: lines.join("\n") }],
+					structuredContent: asJson({
+						total: listing.total,
+						live: listing.live,
+						settled: false,
+						timedOutWaiting: false,
+						outcomes: [],
+						stillRunning: [],
+						runs: listing.rows,
+						unknown: [],
+					}),
+					details: { total: listing.total, live: listing.live },
+				};
+			}
+
+			if (named.length === 0) {
+				// "all" with nothing live: a wait that names no run is a wait that
+				// returns at once, and saying so is clearer than an empty result.
+				return {
+					content: [{ type: "text" as const, text: "No live delegations to wait for." }],
+					structuredContent: asJson({
+						total,
+						live: 0,
+						settled: false,
+						timedOutWaiting: false,
+						outcomes: [],
+						stillRunning: [],
+						runs: [],
+						unknown: [],
+						note: "Nothing was live. Pass a settled run id to read its outcome.",
+					}),
+					details: { total, live: 0 },
+				};
+			}
+
+			const result = await registry.awaitRuns({
+				runIds: named,
+				mode: params.mode === "any" ? "any" : "all",
+				waitMs: params.waitMs ?? 0,
+				signal,
+				claim: true,
+			});
 			const lines = result.outcomes.map((outcome) => formatOutcome(outcome));
 			if (result.stillRunning.length > 0) {
 				lines.push("", "Still running:");
 				for (const outcome of result.stillRunning) {
-					lines.push(`  ${outcome.runId} · ${outcome.status} · ${outcome.turns} turns`);
+					lines.push("  " + outcome.runId + " · " + outcome.status + " · " + outcome.turns + " turns");
 				}
 			}
-			if (result.unknown.length > 0) lines.push("", `Unknown runs: ${result.unknown.join(", ")}`);
+			if (result.unknown.length > 0) lines.push("", "Unknown runs: " + result.unknown.join(", "));
 			if (result.note) lines.push("", result.note);
 			if (lines.length === 0) lines.push("No delegation matched those run ids.");
 			const anyFailure = result.outcomes.some((outcome) => isFailure(outcome.status));
 			return {
 				content: [{ type: "text" as const, text: lines.join("\n") }],
-				structuredContent: asJson(result),
+				structuredContent: asJson({
+					total,
+					live: registry.liveIds().length,
+					settled: result.settled,
+					timedOutWaiting: result.timedOutWaiting,
+					outcomes: result.outcomes,
+					stillRunning: result.stillRunning,
+					runs: [],
+					unknown: result.unknown,
+					note: result.note,
+				}),
 				details: { settled: result.settled, timedOutWaiting: result.timedOutWaiting },
 				isError: anyFailure,
 			};
@@ -559,27 +672,23 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_send",
 		label: "Send To Delegation",
 		description:
-			"Hand a running delegated child one message. The child reads it at its next turn start and treats it as direction for the work, not as a new goal. Delivered through the run directory, so it works across /reload and across processes.",
+			"Hand a running delegated child one message. The child reads it at its next turn start as direction for the existing work, not as a new goal. Delivered through the run directory, so it works across /reload and across processes.",
 		promptSnippet: "Send one message to a running delegation",
 		promptGuidelines: [
 			"Use delegate_send to correct course on a running child instead of cancelling and starting again.",
-			"A message is not a question: the child cannot answer, and it cannot be interrupted mid-turn.",
+			"A message is not a question: the child cannot answer it, and it cannot be interrupted mid-turn.",
 		],
 		parameters: Type.Object({
 			runId: Type.String({ description: "The run to message." }),
 			text: Type.String({ maxLength: 8000, description: "What the child should do differently, in one or two sentences." }),
 		}),
-		outputSchema: Type.Object({
-			ok: Type.Boolean(),
-			runId: Type.String(),
-			error: Type.Optional(Type.String()),
-		}),
+		outputSchema: Type.Object({ ok: Type.Boolean(), runId: Type.String(), error: Type.Optional(Type.String()) }),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const registry = registryFor(ctx);
 			const result = registry.send(params.runId, params.text);
 			const text = result.ok
-				? `Sent to ${params.runId}. The child reads it at its next turn start.`
-				: `Could not send to ${params.runId}: ${result.error ?? "unknown error"}.`;
+				? "Sent to " + params.runId + ". The child reads it at its next turn start."
+				: "Could not send to " + params.runId + ": " + (result.error ?? "unknown error") + ".";
 			return {
 				content: [{ type: "text" as const, text }],
 				structuredContent: asJson({ ok: result.ok, runId: params.runId, error: result.error }),
@@ -593,19 +702,19 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_cancel",
 		label: "Cancel Delegations",
 		description:
-			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a containment verdict. The verdict is 'gone' only when the tree was observed absent; where no process table exists it is 'unproven', never a claim.",
-		promptSnippet: "Cancel delegated goals and report what was proven about the tree",
+			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a containment verdict. 'gone' means the tree was observed absent; where no process table exists the verdict is 'unproven', never a claim.",
+		promptSnippet: "Cancel delegated runs and report what was proven about the tree",
 		promptGuidelines: [
-			"When a delegation is no longer needed or is stuck, call delegate_cancel to terminate it.",
-			"Report the containment verdict as measured: 'unproven' means the platform cannot prove absence, so do not describe the tree as gone.",
+			"When a delegation is no longer needed or is stuck, cancel it instead of waiting out its budget.",
+			"Report containment as measured: 'unproven' means this platform cannot prove absence, so do not describe the tree as gone.",
 		],
 		parameters: Type.Object({
-			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: "One run id, an array of run ids, or the string all." }),
+			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: 'One run id, an array of run ids, or "all" for every live run.' }),
 			graceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000, description: "Grace period between the graceful signal and the fence. Default 3000." })),
 		}),
 		outputSchema: Type.Object({
 			containment: Type.String(),
-			outcomes: Type.Array(outcomeSchema),
+			outcomes: Type.Array(runSchema),
 			unknown: Type.Array(Type.String()),
 			note: Type.Optional(Type.String()),
 		}),
@@ -613,9 +722,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			const registry = registryFor(ctx);
 			const requested = Array.isArray(params.runIds) ? params.runIds : [params.runIds];
 			const all = requested.length === 1 && requested[0] === "all";
-			const runIds = all
-				? registry.list().filter((handle) => !handle.outcome).map((handle) => handle.runId)
-				: requested;
+			const runIds = all ? registry.liveIds() : requested;
 			if (runIds.length === 0) {
 				return {
 					content: [{ type: "text" as const, text: "No running delegations to cancel." }],
@@ -632,9 +739,8 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				content: [{ type: "text" as const, text: lines.join("\n") }],
 				structuredContent: asJson(result),
 				details: { containment: result.containment },
-				// A cancellation that leaked is a failed cancellation. Reporting it
-				// as a clean tool result is the same class of bug as reporting
-				// `unproven` as `gone`.
+				// A cancellation that leaked is a failed cancellation. Reporting it as a
+				// clean tool result is the same class of bug as reporting unproven as gone.
 				isError: result.containment === "leaked",
 			};
 		},
@@ -648,6 +754,13 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			maxCostUsd: parentSpec?.maxCostUsd ?? DEFAULT_MAX_COST_USD,
 			maxDepth: parentSpec?.maxDepth ?? DEFAULT_MAX_DEPTH,
 		},
+		doctor: (ctx): DoctorReport =>
+			runDoctor({
+				registry: registryFor(ctx),
+				sessionId: ctx.sessionManager.getSessionId(),
+				cwd: ctx.cwd,
+				isChild: Boolean(parentSpecPath),
+			}),
 	});
 
 	pi.on("session_start", async (event, ctx) => {
@@ -660,10 +773,20 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		// child that exits minutes later; pruning deleted records no child owns.
 		// Both belong to the session that owns the machine, not to a child.
 		if (parentSpec) return;
+		// The one installation failure worth announcing: an unwritable record root
+		// used to surface days later as a start that failed for an unrelated reason.
+		const warning = startupWarning();
+		if (warning) {
+			try {
+				ctx.ui.notify(warning, "warning");
+			} catch {
+				// a non-interactive session has no footer to write to
+			}
+		}
 		const adopted = await registry.adoptExisting();
 		if (adopted.length > 0) {
 			try {
-				ctx.ui.notify(`delegate: re-adopted ${adopted.length} workspace run(s)`, "info");
+				ctx.ui.notify("delegate: re-adopted " + adopted.length + " workspace run(s)", "info");
 			} catch {
 				// a non-interactive session has no footer to write to
 			}

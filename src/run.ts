@@ -24,6 +24,7 @@ import {
 	formatDuration,
 	formatUsage,
 	isTerminal,
+	MAX_WAIT_MS,
 	parentBudgetVerdict,
 	shortGoal,
 	verifiedStatus,
@@ -84,7 +85,7 @@ import {
 } from "./worktree.ts";
 
 const TICK_MS = 250;
-const INLINE_LIMIT_MS = 10_000;
+const INLINE_LIMIT_MS = MAX_WAIT_MS;
 const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 
 /** What the child writes at the moment it has a verdict. */
@@ -245,6 +246,8 @@ export interface StartRequest {
 	worktree?: boolean;
 	/** Bounded wait for an immediate settle. 0 returns the handle at once. */
 	inlineSettleMs?: number;
+	/** Aborts only the inline wait; the admitted run continues in the background. */
+	signal?: AbortSignal;
 	/**
 	 * Called once admission is real: spec on disk, supervisor spawned, watcher
 	 * running. A registry uses it to register the handle before the inline wait,
@@ -253,7 +256,7 @@ export interface StartRequest {
 	onAdmitted?: (handle: RunHandle) => void;
 	/** Tools active in the parent, used to keep codemode callable in the child. */
 	parentActiveTools?: readonly string[];
-	onProgress?: (progress: RunProgress, status: RunStatus) => void;
+	onProgress?: (progress: RunProgress, status: RunStatus, runId: string) => void;
 	onSettle?: (outcome: RunOutcome) => void;
 }
 
@@ -311,7 +314,7 @@ interface Runtime {
 	tick?: ReturnType<typeof setInterval>;
 	deadline?: ReturnType<typeof setTimeout>;
 	onSettle?: (outcome: RunOutcome) => void;
-	onProgress?: (progress: RunProgress, status: RunStatus) => void;
+	onProgress?: (progress: RunProgress, status: RunStatus, runId: string) => void;
 	resolveDone: (outcome: RunOutcome) => void;
 	lastProgressAt: number;
 }
@@ -684,7 +687,7 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number, sourceP
 									? "limit"
 									: "running";
 					handle.status = live;
-					runtime.onProgress?.(progress, live);
+					runtime.onProgress?.(progress, live, handle.runId);
 				}
 				if (progress.noProgressReason && !runtime.killReason) {
 					runtime.killDetail = progress.noProgressReason;
@@ -892,17 +895,23 @@ export async function startRun(request: StartRequest): Promise<RunHandle> {
 	request.onAdmitted?.(handle);
 
 	// The window is a deadline, not a timer that outlives it: when the run
-	// settles first the timeout is cleared, so nothing keeps the process awake
-	// for the rest of the budget.
+	// settles first or the caller aborts the wait, the timeout and listener are
+	// cleared while the child keeps running in its own process.
 	const inlineSettleMs = Math.min(Math.max(0, request.inlineSettleMs ?? 1000), INLINE_LIMIT_MS);
-	if (inlineSettleMs > 0) {
-		let expired;
+	if (inlineSettleMs > 0 && !request.signal?.aborted) {
+		let expired: ReturnType<typeof setTimeout> | undefined;
+		let onAbort: (() => void) | undefined;
 		const window = new Promise<false>((resolve) => {
 			expired = setTimeout(() => resolve(false), inlineSettleMs);
+			if (request.signal) {
+				onAbort = () => resolve(false);
+				request.signal.addEventListener("abort", onAbort, { once: true });
+			}
 		});
 		const settled = await Promise.race([done.then(() => true), window]);
-		clearTimeout(expired);
-		if (settled && handle.outcome) handle.outcome.settledInline = true;
+		if (expired) clearTimeout(expired);
+		if (onAbort && request.signal) request.signal.removeEventListener("abort", onAbort);
+		if (settled && handle.outcome && !request.signal?.aborted) handle.outcome.settledInline = true;
 	}
 	return handle;
 }
@@ -1048,7 +1057,7 @@ export type AttachResult =
 export async function attachRun(
 	runId: string,
 	spec: RunSpec,
-	sink: { onSettle?: (outcome: RunOutcome) => void; onProgress?: (progress: RunProgress, status: RunStatus) => void },
+	sink: { onSettle?: (outcome: RunOutcome) => void; onProgress?: (progress: RunProgress, status: RunStatus, runId: string) => void },
 	meta?: RunMetaRecord,
 ): Promise<AttachResult> {
 	const paths = runPaths(runId);

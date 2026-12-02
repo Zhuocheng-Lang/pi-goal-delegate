@@ -9,6 +9,14 @@
  * The command runs in the parent, in the child's own working directory, with
  * the parent's environment. Its exit status is the verdict; its output is kept
  * as bounded context for the human and the model.
+ *
+ * The command is a shell command line, by contract: `pnpm test --filter x` is
+ * what a caller writes, and a pipeline or a redirect is a legitimate gate. It is
+ * therefore spawned through a shell, which is exactly as much authority as the
+ * caller already has: `verify` is chosen by the same agent that could run the
+ * same string with the `bash` tool. It is not an injection boundary, and the
+ * only defence that would matter here - refusing shell syntax - would break the
+ * feature it defends.
  */
 
 import { spawn } from "node:child_process";
@@ -61,6 +69,11 @@ export function runVerification(request: VerifyRequest): Promise<VerificationRec
 
 		let child;
 		try {
+			// The shell is the contract, not an accident: see the module header. The
+			// command comes from the delegating agent, which already holds shell
+			// authority in this session, and `PI_DELEGATE_ENV_DROP` is what bounds
+			// what it can reach.
+			// nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true
 			child = spawn(request.command, [], {
 				cwd: request.cwd,
 				shell: true,

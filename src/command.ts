@@ -6,6 +6,7 @@
  *   /delegate read <id|prefix>     one run in full
  *   /delegate log <id|prefix>      the tail of the child output
  *   /delegate cancel <id|prefix|all>  stop runs
+ *   /delegate doctor               check this installation
  *
  * The command is a second front end for the same registry the delegate_* tools
  * use, so it accepts the same options and enforces the same limits. Anything the
@@ -16,6 +17,7 @@
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { MAX_MAX_DEPTH, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
+import { formatDoctor, type DoctorReport } from "./doctor.ts";
 import { readTail } from "./events.ts";
 import { auditResultSchema } from "./result-schema.ts";
 import type { RunRegistry } from "./registry.ts";
@@ -30,6 +32,17 @@ export interface DelegateCommandOptions {
 	/** The registry of the session this command runs in. */
 	registryFor: (ctx: ExtensionCommandContext) => RunRegistry;
 	defaults: { maxTurns: number; timeoutMinutes: number; maxCostUsd?: number; maxDepth?: number };
+	/** The installation self-check, supplied by the extension that owns the tools. */
+	doctor?: (ctx: ExtensionCommandContext) => DoctorReport;
+	/**
+	 * Where a session without a UI writes.
+	 *
+	 * A dependency rather than `process.stdout.write`: a test that replaces the
+	 * process stream also replaces whatever protocol the host is speaking on it,
+	 * and a test that silently eats the runner's own events is a test that never
+	 * reports whether it passed.
+	 */
+	write?: (line: string) => void;
 }
 
 const USAGE = [
@@ -51,10 +64,12 @@ const USAGE = [
 	"  --worktree             give the child its own git worktree and branch",
 	"  --resume <id|session>  continue a previous child session",
 	"  --cwd <dir>            child working directory, relative to the session directory",
+	"  --wait                 hold the turn open until the run settles (the default in print mode)",
+	"  --background           return as soon as the run is admitted (the default in the TUI)",
 	"",
 	"Put -- on its own to end options when the goal itself contains --words.",
 	"",
-	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate send <id> <text> · /delegate cancel <id|prefix|all>",
+	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate send <id> <text> · /delegate cancel <id|prefix|all> · /delegate doctor",
 ].join("\n");
 
 const KNOWN_FLAGS = new Set([
@@ -73,10 +88,12 @@ const KNOWN_FLAGS = new Set([
 	"worktree",
 	"resume",
 	"cwd",
+	"wait",
+	"background",
 ]);
 
 /** Flags that stand alone; their value is their presence. */
-const BOOLEAN_FLAGS = new Set(["isolated", "worktree"]);
+const BOOLEAN_FLAGS = new Set(["isolated", "worktree", "wait", "background"]);
 
 /** Split on whitespace, honouring single and double quotes. */
 function tokenize(input: string): string[] {
@@ -182,7 +199,14 @@ function booleanFlag(value: string | undefined, fallback: boolean, name: string)
 	throw new Error(`--${name} takes true or false.`);
 }
 
-function emit(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" | "error" = "info") {
+function emit(
+	ctx: ExtensionCommandContext,
+	text: string,
+	level: "info" | "warning" | "error" = "info",
+	write: (line: string) => void = (line) => {
+		process.stdout.write(`${line}\n`);
+	},
+) {
 	if (ctx.mode === "tui" || ctx.mode === "rpc") {
 		try {
 			ctx.ui.notify(text, level);
@@ -191,10 +215,13 @@ function emit(ctx: ExtensionCommandContext, text: string, level: "info" | "warni
 		}
 		return;
 	}
-	process.stdout.write(`${text}\n`);
+	write(text);
 }
 
 export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateCommandOptions) {
+	/** Every line this command prints, through the sink the host supplied. */
+	const emitTo = (ctx: ExtensionCommandContext, text: string, level: "info" | "warning" | "error" = "info"): void =>
+		emit(ctx, text, level, options.write);
 	const pane = (ctx: ExtensionCommandContext) => {
 		try {
 			const registry = options.registryFor(ctx);
@@ -227,24 +254,24 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const registry = options.registryFor(ctx);
 		const lines = registry.lines();
 		if (lines.length === 0) {
-			emit(ctx, `No delegations in this session.\n\n${USAGE}`);
+			emitTo(ctx, `No delegations in this session.\n\n${USAGE}`);
 			return;
 		}
 		if (ctx.mode !== "tui") {
-			emit(ctx, ["Delegations:", ...lines].join("\n"));
+			emitTo(ctx, ["Delegations:", ...lines].join("\n"));
 			return;
 		}
 		const choice = await ctx.ui.select("Delegations", ["(close)", ...lines]);
 		if (!choice || choice === "(close)") return;
 		const runId = choice.split(" · ")[0];
-		emit(ctx, (runId ? registry.describe(runId) : undefined) ?? "No such run.");
+		emitTo(ctx, (runId ? registry.describe(runId) : undefined) ?? "No such run.");
 	};
 
 	/** /delegate read: one run in full. */
 	const describeTarget = (ctx: ExtensionCommandContext, target: string) => {
 		const registry = options.registryFor(ctx);
 		const runId = targetRun(registry, target);
-		emit(ctx, runId ? (registry.describe(runId) ?? "No such run.") : "No matching run.");
+		emitTo(ctx, runId ? (registry.describe(runId) ?? "No such run.") : "No matching run.");
 	};
 
 	/** /delegate log: the tail of the child stderr, read from the end. */
@@ -253,14 +280,14 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const runId = targetRun(registry, target);
 		const handle: RunHandle | undefined = runId ? registry.get(runId) : undefined;
 		if (!handle) {
-			emit(ctx, "No matching run.", "error");
+			emitTo(ctx, "No matching run.", "error");
 			return;
 		}
 		try {
 			const log = (await readTail(join(handle.runDir, "child.log"), LOG_TAIL_BYTES)).trim();
-			emit(ctx, log ? log.split("\n").slice(-40).join("\n") : "(no child stderr)");
+			emitTo(ctx, log ? log.split("\n").slice(-40).join("\n") : "(no child stderr)");
 		} catch {
-			emit(ctx, "(no child log yet)");
+			emitTo(ctx, "(no child log yet)");
 		}
 	};
 
@@ -274,7 +301,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const registry = options.registryFor(ctx);
 		const running = registry.list().filter((handle) => !handle.outcome);
 		if (running.length === 0) {
-			emit(ctx, "No running delegations to cancel.");
+			emitTo(ctx, "No running delegations to cancel.");
 			return;
 		}
 		let runIds: string[];
@@ -286,7 +313,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		} else {
 			const runId = resolveId(registry, target);
 			if (!runId) {
-				emit(ctx, `No matching run: ${target}`, "error");
+				emitTo(ctx, `No matching run: ${target}`, "error");
 				return;
 			}
 			runIds = [runId];
@@ -294,13 +321,13 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const result = await registry.cancelRuns({ runIds });
 		pane(ctx);
 		for (const outcome of result.outcomes) {
-			emit(ctx, formatOutcome(outcome), outcome.status === "aborted" ? "warning" : "info");
+			emitTo(ctx, formatOutcome(outcome), outcome.status === "aborted" ? "warning" : "info");
 		}
-		if (result.containment === "leaked") emit(ctx, "WARNING: some descendants survived the fence.", "error");
+		if (result.containment === "leaked") emitTo(ctx, "WARNING: some descendants survived the fence.", "error");
 		if (result.containment === "unproven") {
-			emit(ctx, "Containment unproven: this platform exposes no process table, so absence could not be verified.", "warning");
+			emitTo(ctx, "Containment unproven: this platform exposes no process table, so absence could not be verified.", "warning");
 		}
-		if (result.unknown.length > 0) emit(ctx, `Unknown runs: ${result.unknown.join(", ")}`, "error");
+		if (result.unknown.length > 0) emitTo(ctx, `Unknown runs: ${result.unknown.join(", ")}`, "error");
 	};
 
 	/** /delegate send <id|prefix> <text>: hand a running child one message. */
@@ -309,23 +336,47 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const [target = "", ...rest] = raw.split(/\s+/u);
 		const text = rest.join(" ").trim();
 		if (!target || !text) {
-			emit(ctx, "Usage: /delegate send <id|prefix> <text>", "error");
+			emitTo(ctx, "Usage: /delegate send <id|prefix> <text>", "error");
 			return;
 		}
 		const runId = resolveId(registry, target);
 		if (!runId) {
-			emit(ctx, `No matching run: ${target}`, "error");
+			emitTo(ctx, `No matching run: ${target}`, "error");
 			return;
 		}
 		const result = registry.send(runId, text);
 		pane(ctx);
-		emit(
+		emitTo(
 			ctx,
 			result.ok
 				? `Sent to ${runId}. The child reads it at its next turn start.`
 				: `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
 			result.ok ? "info" : "error",
 		);
+	};
+
+	/**
+	 * /delegate doctor: the installation self-check.
+	 *
+	 * A check that cannot run is reported as the failure it is, not as a crash:
+	 * the command a user runs when nothing works must not be the command that
+	 * throws.
+	 */
+	const report = (ctx: ExtensionCommandContext) => {
+		if (!options.doctor) {
+			emitTo(ctx, "This host did not register the delegate tools, so there is nothing to check.", "error");
+			return;
+		}
+		let text: string;
+		let ok = false;
+		try {
+			const result = options.doctor(ctx);
+			text = formatDoctor(result);
+			ok = result.ok;
+		} catch (error) {
+			text = "delegate doctor failed before it could check anything: " + (error as Error).message;
+		}
+		emitTo(ctx, text, ok ? "info" : "error");
 	};
 
 	/** /delegate <goal> [options]: parse, bound, admit, then report. */
@@ -335,11 +386,11 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		try {
 			parsed = parseInvocation(raw);
 		} catch (error) {
-			emit(ctx, `${(error as Error).message}\n\n${USAGE}`, "error");
+			emitTo(ctx, `${(error as Error).message}\n\n${USAGE}`, "error");
 			return;
 		}
 		if (!parsed.goal) {
-			emit(ctx, USAGE, "error");
+			emitTo(ctx, USAGE, "error");
 			return;
 		}
 
@@ -351,7 +402,12 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		let scope: "session" | "workspace";
 		let isolated: boolean;
 		let worktree: boolean;
+		// Undefined means "whatever the session mode implies": a TUI keeps working
+		// and takes the completion message, print mode has nothing else to live for.
+		let waitMode: boolean | undefined;
 		try {
+			if (parsed.flags.background === "true") waitMode = false;
+			else if (parsed.flags.wait === "true") waitMode = true;
 			maxCostUsd = parsed.flags.cost === undefined
 				? (options.defaults.maxCostUsd ?? 0)
 				: boundedNumber(parsed.flags.cost, 0, "cost", { min: 0, max: 10_000 });
@@ -394,7 +450,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			scope = requestedScope === "workspace" ? "workspace" : "session";
 			isolated = booleanFlag(parsed.flags.isolated, false, "isolated");
 		} catch (error) {
-			emit(ctx, (error as Error).message, "error");
+			emitTo(ctx, (error as Error).message, "error");
 			return;
 		}
 
@@ -419,10 +475,13 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			isolated,
 			worktree,
 			resumeFrom: parsed.flags.resume,
+			// The command waits on `handle.done` when it waits at all, so the
+			// registry's own admission window would only delay the first draw.
+			inlineSettleMs: 0,
 			onProgress: () => pane(ctx),
 		});
 		pane(ctx);
-		emit(
+		emitTo(
 			ctx,
 			[
 				`delegate started · ${handle.runId}`,
@@ -432,15 +491,15 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			].join("\n"),
 		);
 
-		if (ctx.mode === "tui") {
+		if (!(waitMode ?? ctx.mode !== "tui")) {
 			// Nothing keeps a print-mode process alive for a session-scoped run, so
-			// only the interactive path returns immediately.
+			// only the interactive path returns immediately by default.
 			void handle.done.then(() => pane(ctx));
 			return;
 		}
 		const outcome = await handle.done;
 		pane(ctx);
-		emit(ctx, formatOutcome(outcome), outcome.status === "complete" ? "info" : "warning");
+		emitTo(ctx, formatOutcome(outcome), outcome.status === "complete" ? "info" : "warning");
 	};
 
 	pi.registerCommand("delegate", {
@@ -452,6 +511,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 				{ value: "log", label: "log", description: "Tail the child output of one run" },
 				{ value: "send", label: "send", description: "Send a message to a running run" },
 				{ value: "cancel", label: "cancel", description: "Cancel runs" },
+				{ value: "doctor", label: "doctor", description: "Check this installation and report what is wrong" },
 			];
 			const filtered = items.filter((item) => item.value.startsWith(prefix));
 			return filtered.length > 0 ? filtered : null;
@@ -470,6 +530,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			if (first === "log") return tailLog(ctx, raw.slice("log".length).trim());
 			if (first === "cancel") return cancelTarget(ctx, raw.slice("cancel".length).trim());
 			if (first === "send") return sendTarget(ctx, raw.slice("send".length).trim());
+			if (first === "doctor") return report(ctx);
 			return start(ctx, raw);
 		},
 	});

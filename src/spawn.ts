@@ -49,7 +49,7 @@ export function delegateRoot(): string {
 /**
  * Run ids are `dl_<time36>_<random hex>`. Anything else is not a record this
  * extension created, and it is never allowed to name a path: a run id arrives
- * from the model (`delegate_await`) and from a command line, so a value like
+ * from the model (`delegate_status`) and from a command line, so a value like
  * `../../etc` must be rejected before it is joined to the record root.
  */
 const RUN_ID = /^dl_[a-z0-9]+_[a-z0-9]+$/u;
