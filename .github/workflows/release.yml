@@ -33,14 +33,6 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      # Trusted publishing requires npm 11.5.1 or newer. Node 22 still
-      # ships npm 10, which falls back to a login and fails with ENEEDAUTH
-      # before it asks GitHub for the OIDC token granted above.
-      - name: Install npm with trusted publishing support
-        run: |
-          npm install --global npm@11
-          npm --version
-
       - name: Install
         run: pnpm install --frozen-lockfile
 
@@ -61,21 +53,22 @@ jobs:
           fi
 
       # A published version is immutable, so a re-run of this job has nothing
-      # left to do. Failing on "cannot publish over 0.2.0" would turn a retry
-      # after an unrelated flake into a reason to retag the release.
+      # left to do. Failing on an existing version would turn a retry after an
+      # unrelated flake into a reason to retag the release.
       - name: Check the registry for this version
         id: registry
         run: |
-          if npm view "pi-goal-delegate@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+          package="pi-goal-delegate@${GITHUB_REF_NAME#v}"
+          if pnpm view "$package" version >/dev/null 2>&1; then
             echo "published=true" >> "$GITHUB_OUTPUT"
             echo "::notice::${GITHUB_REF_NAME} is already on the registry"
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # --provenance needs the id-token above. No registry-url on setup-node: it
-      # would write an .npmrc with an empty token, and npm would present that
-      # credential instead of the OIDC identity.
+      # pnpm 12.23 exchanges GitHub's OIDC token itself and attaches
+      # provenance. No registry-url on setup-node: an empty configured token is
+      # not a substitute for the trusted identity granted above.
       - name: Publish
         if: steps.registry.outputs.published == 'false'
-        run: npm publish --provenance --access public
+        run: pnpm publish --provenance --access public

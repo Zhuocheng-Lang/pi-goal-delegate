@@ -4,6 +4,15 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-02
+
+### Changed
+
+- **The release pipeline uses pnpm end to end.** Registry checks and publishing
+  use pnpm 12.23's native GitHub OIDC trusted publishing, removing the extra
+  global npm 11 installation while preserving public access and Sigstore
+  provenance. This release changes no runtime code.
+
 ## [0.3.1] - 2026-12-02
 
 The tool surface and the waiting model changed. A caller that passed `wait` or
@@ -91,6 +100,7 @@ keeps working.
   hoisting, the inline default, the `goal_wait` text, and the `onProgress`
   contract.
 
+[0.3.2]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.1
 
 ## [0.2.0] - 2026-12-01
