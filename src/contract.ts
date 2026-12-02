@@ -24,6 +24,15 @@ export const DEFAULT_TIMEOUT_MINUTES = 60;
 export const MAX_TIMEOUT_MINUTES = 240;
 
 /**
+ * The ceiling on a tool-call wait: the ceiling on a delegation itself.
+ *
+ * A wait that outlives the run it waits for is a wait that cannot report a
+ * result, so the two limits are the same number. `codemode` scripts accept
+ * `timeout_ms` up to 2^31-1, so nothing above this module had to cap it.
+ */
+export const MAX_WAIT_MS = MAX_TIMEOUT_MINUTES * 60_000;
+
+/**
  * Delegation depth is the number of further child levels a run tree may create.
  * Zero preserves the original one-level default. An explicit cap enables task
  * decomposition without replacing budget control with unbounded recursion.
