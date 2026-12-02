@@ -289,6 +289,28 @@ test("registry: an aborted wait leaves the run and its record alone", async (t) 
 	assert.equal(deliveries.length, 0, "a cancel reports itself; it does not also queue a message");
 });
 
+test("registry: an aborted inline wait still delivers the completion", async (t) => {
+	delegateEnv(t, { name: "aborted-inline" });
+	const { registry, deliveries } = fakeRegistry(t);
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 50);
+	// The window is open long enough for the fake child to settle inside it; the
+	// abort ends the wait first, which is the case that used to lose the message.
+	const handle = await registry.start({
+		goal: "settles after the abort",
+		maxTurns: 5,
+		timeoutMinutes: 5,
+		model: "faux/faux-1",
+		inlineSettleMs: 8000,
+		signal: controller.signal,
+	});
+	assert.equal(handle.outcome, undefined, "the wait ended before the child did");
+	await handle.done;
+	assert.equal(handle.outcome?.status, "complete", "the child finished on its own");
+	await waitFor(() => deliveries.length === 1, { label: "the completion the aborted wait did not swallow" });
+	assert.match(deliveries[0].content, /complete/);
+});
+
 test("registry: two settles coalesce into one message", async (t) => {
 	delegateEnv(t, { name: "coalesce" });
 	const { registry, deliveries } = fakeRegistry(t);

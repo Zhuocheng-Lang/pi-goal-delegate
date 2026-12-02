@@ -106,7 +106,7 @@ test("guard: an explicit depth budget permits only an attenuated nested layer", 
 	process.env.PI_DELEGATE_SPEC = specPath;
 	const pi = stubPi();
 	delegateExtension(pi);
-	assert.equal(pi.seen.tools.length, 5, "a child below maxDepth may decompose its goal");
+	assert.equal(pi.seen.tools.length, 4, "a child below maxDepth may decompose its goal");
 	const start = pi.seen.tools.find((tool) => tool.name === "delegate_start");
 	await assert.rejects(
 		() => start.execute("call-depth", { goal: "too deep", maxDepth: 2 }, undefined, undefined, stubContext()),
@@ -198,17 +198,16 @@ test("guard: a nested child neither adopts nor prunes the parent's records", asy
 	assert.equal(existsSync(stale.dir), false, "and reclaims the stale record");
 });
 
-test("guard: a parent registers the five tools, the command, and its hooks", async (t) => {
+test("guard: a parent registers the four tools, the command, and its hooks", async (t) => {
 	delegateEnv(t, { name: "guard-parent" });
 	t.after(() => resetRegistries());
 	const pi = stubPi();
 	delegateExtension(pi);
 	assert.deepEqual(pi.seen.tools.map((tool) => tool.name).sort(), [
-		"delegate_await",
 		"delegate_cancel",
-		"delegate_list",
 		"delegate_send",
 		"delegate_start",
+		"delegate_status",
 	]);
 	assert.deepEqual(pi.seen.commands, ["delegate"]);
 	// Two shutdown hooks on purpose: the command clears the footer, the extension
@@ -260,12 +259,16 @@ test("guard: delegate_start declares the same bounds the command enforces", asyn
 	const pi = stubPi();
 	delegateExtension(pi);
 	const start = pi.seen.tools.find((tool) => tool.name === "delegate_start");
+	const status = pi.seen.tools.find((tool) => tool.name === "delegate_status");
 	const properties = start.parameters.properties;
-	assert.equal(properties.maxTurns.maximum, 500);
-	assert.equal(properties.maxTurns.minimum, 1);
-	assert.equal(properties.timeoutMinutes.maximum, 240);
-	assert.equal(properties.inlineSettleMs.maximum, 10_000);
-	assert.equal(properties.maxDepth.minimum, 0);
-	assert.equal(properties.maxDepth.maximum, 3);
+	const options = properties.options.properties;
+	assert.equal(options.maxTurns.maximum, 500);
+	assert.equal(options.maxTurns.minimum, 1);
+	assert.equal(options.timeoutMinutes.maximum, 240);
+	assert.equal(status.parameters.properties.waitMs.maximum, 240 * 60_000);
+	assert.equal(properties.wait.type, "boolean");
+	assert.equal(options.maxDepth.minimum, 0);
+	assert.equal(options.maxDepth.maximum, 3);
 	assert.equal(properties.goal.type, "string");
+	assert.equal(properties.inlineSettleMs, undefined, "the second wait knob is gone");
 });

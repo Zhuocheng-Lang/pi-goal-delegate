@@ -464,7 +464,7 @@ test("gates: a record that cannot be parsed is a typed failure, not an undefined
 	assert.equal(existsSync(unwritable), false);
 });
 
-test("gates: delegate_list is a model-facing tool that claims nothing", async (t) => {
+test("gates: delegate_status is a model-facing tool that claims nothing", async (t) => {
 	if (!gitAvailable()) return;
 	delegateEnv(t, { name: "gate-list", fake: "complete" });
 	t.after(() => resetRegistries());
@@ -481,8 +481,8 @@ test("gates: delegate_list is a model-facing tool that claims nothing", async (t
 		sendMessage() {},
 	};
 	delegateExtension(pi);
-	const listTool = seen.tools.find((tool) => tool.name === "delegate_list");
-	assert.ok(listTool, "delegate_list is registered");
+	const listTool = seen.tools.find((tool) => tool.name === "delegate_status");
+	assert.ok(listTool, "delegate_status is registered");
 	const cwd = projectDir(t, "gate-list");
 	const ctx = {
 		cwd,
@@ -493,16 +493,21 @@ test("gates: delegate_list is a model-facing tool that claims nothing", async (t
 	const emptiness = await listTool.execute("call-1", {}, undefined, undefined, ctx);
 	assert.equal(emptiness.structuredContent.live, 0);
 	assert.match(emptiness.content[0].text, /No delegations/);
+	assert.match(emptiness.content[0].text, /Run root:/, "a session with no runs reports where records would go");
 
 	const startTool = seen.tools.find((tool) => tool.name === "delegate_start");
-	const started = await startTool.execute("call-2", { goal: "a listed goal", maxTurns: 4, inlineSettleMs: 8000 }, undefined, undefined, ctx);
+	const started = await startTool.execute("call-2", { goal: "a listed goal", options: { maxTurns: 4 } }, undefined, undefined, ctx);
 	const runId = started.structuredContent.runId;
 	reapTagged(t, runId);
+	// The default wait returned the outcome, so the listing has a settled run to
+	// show without any second call.
+	assert.equal(started.structuredContent.status, "complete");
 	const listed = await listTool.execute("call-3", {}, undefined, undefined, ctx);
 	assert.equal(listed.structuredContent.runs.length, 1);
 	assert.equal(listed.structuredContent.runs[0].runId, runId);
 	assert.equal(listed.structuredContent.runs[0].status, "complete");
 	assert.equal(listed.structuredContent.runs[0].verified, "not-run");
+	assert.equal(listed.structuredContent.outcomes.length, 0, "a listing reports rows, not claimed outcomes");
 	assert.equal(existsSync(runPaths(runId).outcome), true);
 });
 

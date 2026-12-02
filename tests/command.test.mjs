@@ -36,9 +36,17 @@ function makeRegistry(t, cwd) {
 	return registry;
 }
 
-/** A Pi command host: capture the handler, the notifications, and the footer. */
+/**
+ * A Pi command host: capture the handler, the notifications, and the footer.
+ *
+ * The non-interactive output sink is injected rather than taken from the process:
+ * replacing `process.stdout.write` also replaces the channel the test runner
+ * speaks on, which silently swallowed every result reported while the patch was
+ * installed. A test harness must not be able to do that.
+ */
 function harness(registry, cwd, options = {}) {
 	const notes = [];
+	const printed = [];
 	const commands = new Map();
 	const hooks = new Map();
 	const statuses = [];
@@ -66,6 +74,8 @@ function harness(registry, cwd, options = {}) {
 	registerDelegateCommand(/** @type {any} */ (pi), {
 		registryFor: () => registry,
 		defaults: { maxTurns: 150, timeoutMinutes: 60 },
+		...(options.doctor ? { doctor: options.doctor } : {}),
+		write: (line) => printed.push(line),
 	});
 	const command = commands.get("delegate");
 	assert.ok(command, "the command is registered");
@@ -79,6 +89,7 @@ function harness(registry, cwd, options = {}) {
 		notes,
 		statuses,
 		widgets,
+		printed: () => printed.join("\n"),
 		text: () => notes.map((note) => note.text).join("\n"),
 		lastLevel: () => notes.at(-1)?.level,
 	};
@@ -92,24 +103,6 @@ async function startOne(h, args) {
 	return { handle, spec: JSON.parse(readFileSync(runPaths(handle.runId).spec, "utf8")) };
 }
 
-/**
- * Capture what a print-mode session writes.
- *
- * The window is one command invocation and the original writer is restored
- * before the test reports, so the runner's own stream is untouched.
- */
-function captureStdout(t) {
-	const original = process.stdout.write;
-	const chunks = [];
-	process.stdout.write = (chunk) => {
-		chunks.push(String(chunk));
-		return true;
-	};
-	t.after(() => {
-		process.stdout.write = original;
-	});
-	return () => chunks.join("");
-}
 
 test("/delegate rejects budgets the tool schema would reject", async (t) => {
 	delegateEnv(t, { name: "bounds" });
@@ -306,13 +299,21 @@ test("/delegate cancel refuses an ambiguous or unknown prefix", async (t) => {
 	const second = h.run("nap goal two");
 	await waitFor(() => registry.list().length === 2, { label: "both runs to be admitted" });
 
+	// The two starts were not awaited, so their own "delegate started" notes can
+	// land after these: assert on the refusal itself, not on note order.
+	const refusals = () => h.notes.filter((note) => note.level === "error").map((note) => note.text);
 	await h.run("cancel dl_");
-	assert.equal(h.lastLevel(), "error", "a prefix matching both runs is refused");
-	assert.match(h.text(), /No matching run: dl_/);
+	assert.ok(
+		refusals().some((text) => /No matching run: dl_$/.test(text)),
+		"a prefix matching both runs is refused",
+	);
 	assert.equal(registry.list().filter((handle) => handle.outcome).length, 0, "nothing was cancelled");
 
 	await h.run("cancel dl_zzzzzz");
-	assert.equal(h.lastLevel(), "error", "a prefix matching nothing is refused");
+	assert.ok(
+		refusals().some((text) => /No matching run: dl_zzzzzz/.test(text)),
+		"a prefix matching nothing is refused",
+	);
 
 	await registry.cancelRuns({ runIds: registry.list().map((handle) => handle.runId), graceMs: 0 });
 	await Promise.all([first, second]);
@@ -424,9 +425,8 @@ test("/delegate writes to stdout when the session has no UI", async (t) => {
 	const cwd = projectDir(t, "cwd");
 	const registry = makeRegistry(t, cwd);
 	const h = harness(registry, cwd, { mode: "print" });
-	const written = captureStdout(t);
 	await h.run("a completed goal");
-	assert.match(written(), /delegate started/, "a print session gets the line, not a notification");
+	assert.match(h.printed(), /delegate started/, "a print session gets the line, not a notification");
 	assert.equal(h.notes.length, 0, "and no UI notification");
 });
 
@@ -438,4 +438,94 @@ test("/delegate clears its footer when the session shuts down", async (t) => {
 	await h.shutdown({ reason: "quit" });
 	assert.equal(h.statuses.at(-1), undefined, "the status is cleared, not left stale");
 	assert.equal(h.widgets.at(-1), undefined, "the widget is cleared too");
+
+});
+
+test("/delegate doctor reports every level and never starts a run", async (t) => {
+	delegateEnv(t, { name: "doctor" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, {
+		doctor: () => ({
+			ok: false,
+			checks: [
+				{ name: "manifest", level: "ok", detail: "pi-goal-delegate 0.3.0" },
+				{ name: "run root", level: "warn", detail: "/tmp/home · 0 records", hint: "created with the first start" },
+				{ name: "launcher", level: "fail", detail: "the child launcher does not exist: /nope" },
+			],
+		}),
+	});
+	await h.run("doctor");
+	const text = h.text();
+	assert.match(text, /^delegate doctor/);
+	assert.match(text, /manifest\s+ok/);
+	assert.match(text, /run root\s+warn/);
+	assert.match(text, /launcher\s+fail/);
+	assert.match(text, /created with the first start/, "a hint is printed under its check");
+	assert.match(text, /At least one check failed/);
+	assert.equal(h.lastLevel(), "error", "a failing installation is an error, not a note");
+	assert.equal(registry.list().length, 0, "doctor starts nothing");
+});
+
+test("/delegate doctor says so when the host registered no doctor", async (t) => {
+	delegateEnv(t, { name: "doctor-absent" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	await h.run("doctor");
+	assert.match(h.text(), /did not register the delegate tools/);
+	assert.equal(h.lastLevel(), "error");
+});
+
+test("/delegate doctor reports a check that throws instead of throwing", async (t) => {
+	delegateEnv(t, { name: "doctor-throws" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd, {
+		doctor: () => {
+			throw new Error("the registry is on fire");
+		},
+	});
+	await h.run("doctor");
+	assert.match(h.text(), /failed before it could check anything: the registry is on fire/);
+	assert.equal(h.lastLevel(), "error");
+});
+
+test("/delegate doctor is offered in the completion list", async (t) => {
+	delegateEnv(t, { name: "doctor-complete" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	assert.deepEqual(h.completions("d").map((item) => item.value), ["doctor"]);
+});
+
+test("/delegate --background returns in a print session, --wait holds a TUI", async (t) => {
+	delegateEnv(t, { name: "wait-flags", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const print = harness(registry, cwd, { mode: "print" });
+	await print.run("a long goal --background");
+	assert.match(print.printed(), /delegate started/, "the print path returned at admission");
+	assert.equal(registry.list().length, 1);
+	assert.equal(registry.list()[0].outcome, undefined, "the child is still running");
+
+	const tui = harness(registry, cwd, { mode: "tui" });
+	const waiting = tui.run("another long goal --wait");
+	await waitFor(() => registry.list().length === 2, { label: "the second run to be admitted" });
+	let settled = false;
+	void waiting.then(() => {
+		settled = true;
+	});
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(settled, false, "--wait keeps the TUI call open");
+	await registry.cancelAll("abort");
+	await waiting;
+});
+
+test("/delegate usage documents the mode flags", async (t) => {
+	delegateEnv(t, { name: "usage-wait" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	await h.run("");
+	for (const option of ["--wait", "--background", "--verify", "--cost", "--resume", "--worktree"]) {
+		assert.ok(h.text().includes(option), "usage names " + option);
+	}
+	assert.match(h.text(), /doctor/, "usage points at the self-check");
 });

@@ -152,7 +152,7 @@ function customMessages(session, type) {
 
 /** Start a run and return its id. */
 async function startRun(harness, goal, options = {}) {
-	const started = await harness.callTool("delegate_start", { goal, maxTurns: 6, inlineSettleMs: 0, ...options });
+	const started = await harness.callTool("delegate_start", { goal, options: { maxTurns: 6 }, wait: false, ...options });
 	return started.structuredContent.runId;
 }
 
@@ -160,10 +160,10 @@ test("the five tools and the command are registered", { timeout: 60_000 }, async
 	const harness = await createHarness(t);
 	try {
 		const names = harness.toolNames().filter((name) => name.startsWith("delegate_"));
-		assert.deepEqual(names.sort(), ["delegate_await", "delegate_cancel", "delegate_list", "delegate_send", "delegate_start"]);
+		assert.deepEqual(names.sort(), ["delegate_cancel", "delegate_send", "delegate_start", "delegate_status"]);
 		const start = harness.definition("delegate_start");
 		assert.equal(start.parameters.required?.includes("goal"), true);
-		assert.ok(start.parameters.properties.maxTurns, "maxTurns is declared");
+		assert.ok(start.parameters.properties.options.properties.maxTurns, "maxTurns is declared inside options");
 		assert.ok(start.outputSchema, "delegate_start declares an output schema");
 	} finally {
 		harness.dispose();
@@ -176,8 +176,7 @@ test("delegate_start returns a settled handle with structured content", { timeou
 		const result = await harness.callTool("delegate_start", {
 			goal: "fixture goal",
 			doneWhen: "the fixture wrote a complete result",
-			maxTurns: 6,
-			inlineSettleMs: 8000,
+			options: { maxTurns: 6 },
 		});
 		const text = result.content.map((block) => block.text ?? "").join("\n");
 		assert.match(text, /delegate complete/);
@@ -197,7 +196,7 @@ test("delegate_start marks a failed delegation as an error", { timeout: 90_000 }
 	const harness = await createHarness(t);
 	try {
 		process.env.PI_DELEGATE_FAKE = "crash";
-		const result = await harness.callTool("delegate_start", { goal: "fixture crash", maxTurns: 4, inlineSettleMs: 8000 });
+		const result = await harness.callTool("delegate_start", { goal: "fixture crash", options: { maxTurns: 4 } });
 		assert.equal(result.isError, true, "a crashed child is a failed tool call");
 		assert.equal(result.structuredContent.status, "error");
 		const text = result.content.map((block) => block.text ?? "").join("\n");
@@ -211,7 +210,7 @@ test("a settle with no await arrives as a delegate-completion message", { timeou
 	const harness = await createHarness(t);
 	try {
 		harness.faux.setResponses([
-			fauxAssistantMessage([fauxToolCall("delegate_start", { goal: "fixture goal", maxTurns: 6, inlineSettleMs: 0 })], {
+			fauxAssistantMessage([fauxToolCall("delegate_start", { goal: "fixture goal", options: { maxTurns: 6 }, wait: false })], {
 				stopReason: "toolUse",
 			}),
 			fauxAssistantMessage("ending the turn without awaiting"),
@@ -228,15 +227,15 @@ test("a settle with no await arrives as a delegate-completion message", { timeou
 	}
 });
 
-test("delegate_await reports the run it waited for and is repeatable", { timeout: 90_000 }, async (t) => {
+test("delegate_status reports the run it waited for and is repeatable", { timeout: 90_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
 		harness.faux.setResponses([
-			fauxAssistantMessage([fauxToolCall("delegate_start", { goal: "fixture goal", maxTurns: 6, inlineSettleMs: 0 })], {
+			fauxAssistantMessage([fauxToolCall("delegate_start", { goal: "fixture goal", options: { maxTurns: 6 }, wait: false })], {
 				stopReason: "toolUse",
 			}),
 			(context) =>
-				fauxAssistantMessage([fauxToolCall("delegate_await", { runIds: runIdOfFrom(context), waitMs: 20_000 })], {
+				fauxAssistantMessage([fauxToolCall("delegate_status", { runIds: runIdOfFrom(context), waitMs: 20_000 })], {
 					stopReason: "toolUse",
 				}),
 			fauxAssistantMessage("done"),
@@ -247,7 +246,7 @@ test("delegate_await reports the run it waited for and is repeatable", { timeout
 		assert.doesNotMatch(text, /Still running/);
 
 		// The same run stays readable: a settle is claimed, not consumed.
-		const again = await harness.callTool("delegate_await", { runIds: runIdOfFrom({ messages: harness.session.messages }), waitMs: 0 });
+		const again = await harness.callTool("delegate_status", { runIds: runIdOfFrom({ messages: harness.session.messages }), waitMs: 0 });
 		assert.equal(again.structuredContent.outcomes.length, 1);
 		assert.equal(again.structuredContent.outcomes[0].status, "complete");
 	} finally {
@@ -255,13 +254,13 @@ test("delegate_await reports the run it waited for and is repeatable", { timeout
 	}
 });
 
-test("delegate_await with waitMs 0 is a snapshot that cancels nothing", { timeout: 90_000 }, async (t) => {
+test("delegate_status with waitMs 0 is a snapshot that cancels nothing", { timeout: 90_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
 		process.env.PI_DELEGATE_FAKE = "nap";
 		const runId = await startRun(harness, "fixture nap goal");
 		await waitFor(() => napPids(runId).length > 0, { label: "the child's grandchild to start" });
-		const snapshot = await harness.callTool("delegate_await", { runIds: runId, waitMs: 0 });
+		const snapshot = await harness.callTool("delegate_status", { runIds: runId, waitMs: 0 });
 		assert.equal(snapshot.structuredContent.settled, false);
 		assert.equal(snapshot.structuredContent.stillRunning.length, 1);
 		assert.equal(snapshot.structuredContent.outcomes.length, 0);
@@ -272,7 +271,7 @@ test("delegate_await with waitMs 0 is a snapshot that cancels nothing", { timeou
 	}
 });
 
-test("delegate_await mode any returns at the first settle", { timeout: 90_000 }, async (t) => {
+test("delegate_status mode any returns at the first settle", { timeout: 90_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
 		const soon = await startRun(harness, "fixture goal that finishes");
@@ -280,7 +279,7 @@ test("delegate_await mode any returns at the first settle", { timeout: 90_000 },
 		const later = await startRun(harness, "fixture goal that naps");
 		await waitFor(() => napPids(later).length > 0, { label: "the napping child to start" });
 
-		const result = await harness.callTool("delegate_await", { runIds: [soon, later], mode: "any", waitMs: 20_000 });
+		const result = await harness.callTool("delegate_status", { runIds: [soon, later], mode: "any", waitMs: 20_000 });
 		assert.equal(result.structuredContent.settled, true);
 		assert.equal(result.structuredContent.timedOutWaiting, false, "any returns as soon as one settles");
 		assert.deepEqual(result.structuredContent.outcomes.map((outcome) => outcome.runId), [soon]);
@@ -291,14 +290,14 @@ test("delegate_await mode any returns at the first settle", { timeout: 90_000 },
 	}
 });
 
-test("delegate_await expiry reports the deadline and cancels nothing", { timeout: 90_000 }, async (t) => {
+test("delegate_status expiry reports the deadline and cancels nothing", { timeout: 90_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
 		process.env.PI_DELEGATE_FAKE = "nap";
 		const runId = await startRun(harness, "fixture nap goal");
 		await waitFor(() => napPids(runId).length > 0, { label: "the child's grandchild to start" });
 
-		const result = await harness.callTool("delegate_await", { runIds: runId, waitMs: 300 });
+		const result = await harness.callTool("delegate_status", { runIds: runId, waitMs: 300 });
 		assert.equal(result.structuredContent.settled, false);
 		assert.equal(result.structuredContent.timedOutWaiting, true);
 		assert.match(result.structuredContent.note, /nothing was cancelled/);
@@ -309,10 +308,10 @@ test("delegate_await expiry reports the deadline and cancels nothing", { timeout
 	}
 });
 
-test("delegate_await reports ids it does not know", { timeout: 90_000 }, async (t) => {
+test("delegate_status reports ids it does not know", { timeout: 90_000 }, async (t) => {
 	const harness = await createHarness(t);
 	try {
-		const result = await harness.callTool("delegate_await", { runIds: "dl_nosuchrun", waitMs: 0 });
+		const result = await harness.callTool("delegate_status", { runIds: "dl_nosuchrun", waitMs: 0 });
 		assert.deepEqual(result.structuredContent.unknown, ["dl_nosuchrun"]);
 		assert.equal(result.structuredContent.outcomes.length, 0);
 		const text = result.content.map((block) => block.text ?? "").join("\n");
@@ -377,9 +376,9 @@ test("/reload hands live runs to the new activation", { timeout: 90_000 }, async
 		harness.refresh();
 		assert.deepEqual(
 			harness.toolNames().filter((name) => name.startsWith("delegate_")).sort(),
-			["delegate_await", "delegate_cancel", "delegate_list", "delegate_send", "delegate_start"],
+			["delegate_cancel", "delegate_send", "delegate_start", "delegate_status"],
 		);
-		const snapshot = await harness.callTool("delegate_await", { runIds: runId, waitMs: 0 });
+		const snapshot = await harness.callTool("delegate_status", { runIds: runId, waitMs: 0 });
 		assert.equal(snapshot.structuredContent.stillRunning.length, 1, "the run survived the reload");
 		const cancelled = await harness.callTool("delegate_cancel", { runIds: runId, graceMs: 0 });
 		assert.equal(cancelled.structuredContent.outcomes[0].status, "aborted");
