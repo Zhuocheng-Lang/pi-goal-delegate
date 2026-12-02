@@ -1,7 +1,7 @@
 {
   "name": "pi-goal-delegate",
-  "version": "0.2.0",
-  "description": "Bounded delegation for Pi: one self-contained goal, a fresh child agent, and a contract that says when it is done and what proves it.",
+  "version": "0.3.0",
+  "description": "Bounded delegation for Pi: one goal, a fresh child agent, and a return value that says verified or not. Waits inline by default; wait: false returns a live handle.",
   "type": "module",
   "license": "MPL-2.0",
   "author": "Zhuocheng-Lang <2435060515@st.usst.edu.cn>",

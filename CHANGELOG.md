@@ -4,6 +4,85 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+The tool surface and the waiting model changed. A caller that passed `wait` or
+`inlineSettleMs`, or called `delegate_list`, needs one edit; everything else
+keeps working.
+
+### Changed
+
+- **`delegate_start` waits for the outcome by default.** `wait` defaults to
+  `true`, and the wait is bounded by the run's own `timeoutMinutes` instead of by
+  a separate knob. Every recorded delegation ran longer than 60 seconds (median
+  1102 s), so a synchronous caller could never see a result and was pushed into
+  cross-turn polling. Inline completion is now the ordinary path in `codemode`,
+  in a fan-out, and under `/goal`; `wait: false` is the deliberate background
+  opt-in.
+- **The wait ceiling is the delegation budget.** `MAX_WAIT_MS` follows
+  `MAX_TIMEOUT_MINUTES` (4 hours) instead of 50 seconds, for both the inline
+  window and `delegate_status.waitMs`. A `codemode` script accepts
+  `timeout_ms` up to 2^31-1, so the old 50-second cap was a limit this package
+  invented and then enforced against its own callers.
+- **Four tools instead of five.** `delegate_list` folded into
+  `delegate_status`, which lists when called with no `runIds` and waits when
+  given one. `delegate_start` exposes seven top-level parameters instead of
+  eighteen: `goal`, `doneWhen`, `verify`, `context`, `wait`, `worktree`, and
+  an `options` object for the budget, model, scope, and resume knobs. The
+  declared output schema is a compact projection: the four declarations measure
+  8,223 characters on the same metric that measured 20,257 for the five they
+  replace.
+- **`inlineSettleMs` is gone from the tool schema.** One knob decides the mode,
+  and the run's own `timeoutMinutes` decides the ceiling: a call can never wait
+  longer than the delegation it waits for. `wait: false` returns the handle as
+  soon as the run is admitted; any later wait is
+  `delegate_status({ runIds, waitMs })`.
+- **`/goal` guidance is unconditional and exact.** When `delegate_start`
+  returns a live handle it reads the active goal id from the session and prints
+  the `goal_wait` call that pauses Goal mode until `delegate-completion`
+  arrives, instead of a paragraph of advice.
+
+### Fixed
+
+- **A settle is claimed exactly when it is reported.** `delegate_start` and
+  `delegate_status` claim the outcomes they return, and nothing else, so an
+  aborted inline wait hands its settle back to the completion channel instead of
+  dropping it, and a reported settle is never announced twice.
+- **The progress callback cannot read a handle that does not exist yet.**
+  `registry.start({ onProgress })` passes the run id to the callback, so the
+  callback no longer closes over the `const handle` that `await start()` has not
+  assigned. The one real call in the 24 November session crashed Pi with exactly
+  that temporal-dead-zone read.
+- **A near-miss argument starts the run.** A known option name passed at the top
+  level instead of inside `options` is lifted before validation, so `timeoutMinutes`
+  is not a schema error.
+- **`/delegate` takes its output sink as a dependency.** The print-mode path wrote
+  to `process.stdout` directly, so the command suite had to replace that stream to
+  read what it wrote; in a test runner that reports over the same stream, every
+  result produced while the replacement was installed vanished. Seven tests ran
+  without being reported. `DelegateCommandOptions.write` replaces the module-level
+  stream, and no suite patches `process.stdout` any more.
+
+### Added
+
+- **`/delegate doctor`.** One check per line for the parts that fail silently:
+  the extension path and package manifest, run-root existence and writability,
+  the child launcher, git, live runs, the retention plan, the configured limits,
+  the session mode, and the containment mode. The same run-root check runs at
+  `session_start` and warns instead of failing days later.
+- **A reported retention plan.** `scanRetention()` answers what the next prune
+  would remove and why, without deleting anything.
+- **`delegate_status` reports the run root** and the record count when the
+  session has no runs, so an agent can tell "nothing has run" from "the record
+  root moved".
+- **`/delegate --wait` and `/delegate --background`** select the mode the command
+  otherwise derives from the session: TUI returns a handle, print mode waits.
+- `tests/surface.test.mjs`: the four-tool surface, the schema size budget, option
+  hoisting, the inline default, the `goal_wait` text, and the `onProgress`
+  contract.
+
+[0.3.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.0
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
