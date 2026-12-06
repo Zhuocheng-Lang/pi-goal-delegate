@@ -44,14 +44,22 @@ async function startTracked(t, request) {
 	return handle;
 }
 
-test("timeout: the parent's wall clock ends the run as timeout", async (t) => {
+test("timeout: the parent's backstop ends a silent run as timeout", async (t) => {
+	// Active time is the budget, and a silent child spends none of it: the nap
+	// grandchild produces no event, no log growth and no CPU progress, so the
+	// active budget cannot fire no matter how long it sits there. The backstop is
+	// the net that catches it, and its grace is the only thing standing between
+	// this run and forever, so the test drives it directly.
+	process.env.PI_DELEGATE_BACKSTOP_GRACE_MS = "0";
 	delegateEnv(t, { name: "timeout", fake: "nap" });
 	// The schema caps timeoutMinutes at 1, so the deadline is exercised directly.
 	const handle = await startTracked(t, baseRequest({ timeoutMinutes: 1 / 60 }));
 	await waitFor(() => napPids(handle.runId).length > 0, { label: "the grandchild to start" });
 
-	const outcome = await handle.done;
-	assert.equal(outcome.status, "timeout", "the deadline, not the child, ended the run");
+	// Bounded, so a regression fails here instead of hanging the suite: a run that
+	// nobody ends is the defect this test exists to catch.
+	const outcome = await waitFor(() => handle.outcome, { timeoutMs: 30_000, label: "the parent to end the run" });
+	assert.equal(outcome.status, "timeout", "the backstop, not the child, ended the run");
 	assert.deepEqual(outcome.leakedPids ?? [], [], "a timeout still fences the tree");
 	assert.deepEqual(napPids(handle.runId), [], "and proves it gone");
 });

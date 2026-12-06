@@ -58,8 +58,8 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
-    "test:coverage": "node --test --experimental-test-coverage tests/*.test.mjs",
+    "test": "node --test --test-timeout=120000 tests/*.test.mjs",
+    "test:coverage": "node --test --test-timeout=120000 --experimental-test-coverage tests/*.test.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "verify": "pnpm run typecheck && pnpm test"
   }
