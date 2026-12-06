@@ -20,7 +20,7 @@
  * the snapshot says it has no repository, and the report is empty.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 
 /** One porcelain entry: the two status columns and the path they describe. */
 export interface WorkspaceEntry {
@@ -68,18 +68,29 @@ export interface GitProbe {
 	stderr: string;
 }
 
-function runGit(args: readonly string[], cwd: string): GitProbe {
-	const result = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
-		cwd,
-		encoding: "utf8",
-		timeout: 60_000,
-		windowsHide: true,
+/**
+ * One git probe, awaited.
+ *
+ * `spawnSync` was the obvious way to read three values in a row, and it blocks
+ * the parent's event loop for the whole of it: a `git status` on a large
+ * repository is seconds, and the parent is the process a human is typing into.
+ * The probes do not depend on each other, so they also run together.
+ */
+function runGit(args: readonly string[], cwd: string): Promise<GitProbe> {
+	return new Promise<GitProbe>((resolveProbe) => {
+		execFile(
+			"git",
+			["-c", "core.fsmonitor=false", ...args],
+			{ cwd, encoding: "utf8", timeout: 60_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+			(error, stdout, stderr) => {
+				resolveProbe({
+					ok: !error,
+					stdout: (stdout ?? "").replace(/\s+$/u, ""),
+					stderr: (stderr ?? "").trim() || (error ? String(error) : ""),
+				});
+			},
+		);
 	});
-	return {
-		ok: result.status === 0,
-		stdout: (result.stdout ?? "").replace(/\s+$/u, ""),
-		stderr: (result.stderr ?? "").trim() || (result.error ? String(result.error) : ""),
-	};
 }
 
 /** One porcelain line as an entry, keeping the status columns exactly as git wrote them. */
@@ -112,16 +123,20 @@ export function porcelainEntries(status: string): WorkspaceEntry[] {
  * and status names the paths. All three come from the same repository, and a
  * directory outside one answers with no repository rather than an error.
  */
-export function snapshotWorkspace(cwd: string, options: { limit?: number } = {}): WorkspaceSnapshot {
+export async function snapshotWorkspace(cwd: string, options: { limit?: number } = {}): Promise<WorkspaceSnapshot> {
 	const limit = Math.max(1, options.limit ?? DEFAULT_MUTATION_LIMIT);
-	const root = runGit(["rev-parse", "--show-toplevel"], cwd);
+	const root = await runGit(["rev-parse", "--show-toplevel"], cwd);
 	if (!root.ok || !root.stdout) {
 		return { entries: [], truncated: false };
 	}
 	const repo = root.stdout;
-	const head = runGit(["rev-parse", "HEAD"], repo);
-	const index = runGit(["write-tree"], repo);
-	const status = runGit(["status", "--porcelain"], repo);
+	// Three independent reads: issued together, so the seal waits for the slowest
+	// one instead of for their sum.
+	const [head, index, status] = await Promise.all([
+		runGit(["rev-parse", "HEAD"], repo),
+		runGit(["write-tree"], repo),
+		runGit(["status", "--porcelain"], repo),
+	]);
 	if (!status.ok) {
 		return {
 			repo,
@@ -142,16 +157,38 @@ export function snapshotWorkspace(cwd: string, options: { limit?: number } = {})
 	};
 }
 
-/** The mutation report between a snapshot taken at admission and one taken at seal. */
-export function mutationReport(before: WorkspaceSnapshot | undefined, after: WorkspaceSnapshot): MutationReport {
-	const headBefore = before?.head;
-	const headAfter = after.head;
+/** The paths a snapshot already reported, split the way a report splits them. */
+function pathsOf(snapshot: WorkspaceSnapshot | undefined): { changed: Set<string>; untracked: Set<string> } {
 	const changed = new Set<string>();
 	const untracked = new Set<string>();
-	for (const entry of after.entries) {
+	for (const entry of snapshot?.entries ?? []) {
 		if (entry.status === "??") untracked.add(entry.path);
 		else if (entry.status.trim()) changed.add(entry.path);
 	}
+	return { changed, untracked };
+}
+
+/**
+ * The mutation report between a snapshot taken at admission and one taken at seal.
+ *
+ * The report is a difference, not a listing: a checkout that was already dirty
+ * when the run was admitted names those paths at the seal too, and counting them
+ * as the run's work would let a run that did nothing pass `expectChanges` and be
+ * credited with the caller's uncommitted edits.
+ *
+ * The comparison is by path, not by content. A file the caller had already
+ * modified and the child modified again is indistinguishable from one the child
+ * never touched, so it is left out. That is the honest direction for an error:
+ * the report can under-credit a run, and it cannot attribute somebody else's
+ * work to it.
+ */
+export function mutationReport(before: WorkspaceSnapshot | undefined, after: WorkspaceSnapshot): MutationReport {
+	const headBefore = before?.head;
+	const headAfter = after.head;
+	const prior = pathsOf(before);
+	const now = pathsOf(after);
+	const changed = new Set([...now.changed].filter((path) => !prior.changed.has(path)));
+	const untracked = new Set([...now.untracked].filter((path) => !prior.untracked.has(path)));
 	return {
 		...(headBefore ? { headBefore } : {}),
 		...(headAfter ? { headAfter } : {}),

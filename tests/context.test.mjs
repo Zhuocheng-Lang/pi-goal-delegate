@@ -450,7 +450,7 @@ test("exact: the outcome records the pinned capture's facts", async (t) => {
 		model: "claude-x",
 		api: "anthropic-messages",
 		at: Date.now() - 4_000,
-		payload: { model: "claude-x", messages: [{ role: "user", content: "q" }], tools: [] },
+		payload: { model: "claude-x", messages: [{ role: "user", content: "q" }], tools: [{ name: "read" }] },
 	};
 	writeCapture(capture);
 	const handle = await startRun({

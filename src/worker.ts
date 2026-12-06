@@ -379,9 +379,15 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		// an aborted or expired run must not spend two more minutes in a check whose
 		// answer can no longer be recorded.
 		if (signal?.aborted) return { ok: false, message: "The delegation was cancelled before its completion gate ran; no verdict was recorded." };
-		const remaining = spec.deadline - Date.now();
-		if (Number.isFinite(remaining) && remaining <= 0) {
-			return { ok: false, message: "The run's deadline has already passed, so its completion gate was not run." };
+		// The budget this compares against is the one the run is actually spent
+		// on: active time. The absolute deadline is a wall-clock instant, so a host
+		// that suspended for two hours left a healthy run whose remaining time was
+		// negative, and its completion was refused for a deadline that had already
+		// been paid for. `maxActiveMs` is the same number of minutes of work.
+		const planned = Number.isFinite(spec.deadline) ? Math.max(0, spec.deadline - spec.createdAt) : Number.POSITIVE_INFINITY;
+		const remaining = Number.isFinite(planned) ? planned - clock.totalMs : Number.POSITIVE_INFINITY;
+		if (remaining <= 0) {
+			return { ok: false, message: "The run's active budget is spent, so its completion gate was not run." };
 		}
 		const configured = Number(process.env.PI_DELEGATE_VERIFY_TIMEOUT_MS ?? DEFAULT_VERIFY_TIMEOUT_MS);
 		const limitMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_VERIFY_TIMEOUT_MS;
@@ -731,7 +737,11 @@ export default function delegateWorker(pi: ExtensionAPI) {
 					: true;
 		if (!toolFree) return;
 		const text = typeof content === "string" ? content : assistantTextOf([message]);
-		const notice = quotaNotice(text, quotaPatterns);
+		// An exact child's answer IS a JSON object, and a completion that mentions
+		// a quota is a report about one, not a notice. Everything else is scanned
+		// only for a leading notice: a provider that declines leads with it, while
+		// "fixed the insufficient_quota handling" is a sentence about the work.
+		const notice = lastJsonObject(text) ? undefined : quotaNotice(text, quotaPatterns);
 		if (!notice) return;
 		finish("error", `quota-exhausted: the provider declined the work (matched "${notice}") instead of answering.`);
 		stopRun();

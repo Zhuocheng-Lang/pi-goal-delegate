@@ -235,6 +235,17 @@ export const DEFAULT_MAX_GAP_MS = 60_000;
 /** How long a run may produce no evidence before it is reported as stalled. */
 export const DEFAULT_STALL_MS = 10 * 60_000;
 
+/**
+ * Awake time a run may hold past its active budget before the backstop ends it.
+ *
+ * Active time answers "how much work did this buy". It cannot answer "is this
+ * process still there for a reason", because a child blocked in one call
+ * produces no evidence at all: the busy-wait and the two-hour network hang look
+ * identical, and neither advances the active clock. This grace is what stops a
+ * silent run from holding a slot, an inline wait, and a checkout forever.
+ */
+export const DEFAULT_BACKSTOP_GRACE_MS = 5 * 60_000;
+
 /** The stall window, from PI_DELEGATE_STALL_MS. A malformed value keeps the default. */
 export function stallMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
 	return positiveFromEnv(env.PI_DELEGATE_STALL_MS, DEFAULT_STALL_MS);
@@ -246,6 +257,11 @@ export function stallMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
  */
 export function maxGapMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
 	return positiveFromEnv(env.PI_DELEGATE_MAX_GAP_MS, DEFAULT_MAX_GAP_MS);
+}
+
+/** The backstop grace, from PI_DELEGATE_BACKSTOP_GRACE_MS. Malformed keeps the default. */
+export function backstopGraceMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+	return positiveFromEnv(env.PI_DELEGATE_BACKSTOP_GRACE_MS, DEFAULT_BACKSTOP_GRACE_MS);
 }
 
 function positiveFromEnv(raw: string | undefined, fallback: number): number {
@@ -342,6 +358,41 @@ export function noteActiveCpu(
 	}
 	if (progress && clock.openTools.size > 0) noteActiveEvidence(clock, at);
 	return progress;
+}
+
+/**
+ * Awake time: the clock that keeps running while the run says nothing.
+ *
+ * It advances on every observation of the host, evidence or not, and it charges
+ * the smaller of the wall-clock gap and the monotonic gap. A host that suspends
+ * for two hours moves the wall clock and not the monotonic clock, so the sleep
+ * costs nothing; a process that was merely descheduled moves both, so it costs
+ * what it took. This is the clock a run's backstop is measured on, and it is the
+ * reason a silent deadlock can be told apart from a long build.
+ */
+export interface AwakeClock {
+	/** Awake milliseconds observed so far. */
+	totalMs: number;
+	/** Wall-clock reference of the last advance (Date.now). */
+	wall: number;
+	/** Monotonic reference of the last advance (performance.now). */
+	mono: number;
+}
+
+export function emptyAwakeClock(now: number = Date.now(), mono: number = monotonicNow()): AwakeClock {
+	return { totalMs: 0, wall: now, mono };
+}
+
+/** Advance the awake clock by what really elapsed awake, and return its total. */
+export function noteAwake(clock: AwakeClock, wall: number = Date.now(), mono: number = monotonicNow()): number {
+	const wallGap = wall - clock.wall;
+	const monoGap = mono - clock.mono;
+	// The smaller of the two is real elapsed time with a host suspend removed: a
+	// suspend inflates the wall gap and leaves the monotonic gap at one tick.
+	if (wallGap > 0 && monoGap > 0) clock.totalMs += Math.min(wallGap, monoGap);
+	clock.wall = wall;
+	clock.mono = mono;
+	return clock.totalMs;
 }
 
 /** The stall this clock is in, when it has produced no evidence for `stallMs`. */
@@ -776,7 +827,9 @@ export const DEFAULT_EXHAUSTED_PATTERNS: readonly string[] = [
  */
 export function exhaustedPatterns(env: NodeJS.ProcessEnv = process.env): RegExp[] {
 	const raw = env.PI_DELEGATE_EXHAUSTED_PATTERNS;
-	const sources = raw?.trim() ? raw.split(",").map((entry) => entry.trim()).filter(Boolean) : DEFAULT_EXHAUSTED_PATTERNS;
+	// One pattern per line or semicolon: a comma is part of a quantifier
+	// (`{1,3}`, `a, b`), so splitting on it cut patterns in half.
+	const sources = raw?.trim() ? raw.split(/[\n;]/u).map((entry) => entry.trim()).filter(Boolean) : DEFAULT_EXHAUSTED_PATTERNS;
 	const patterns: RegExp[] = [];
 	for (const source of sources) {
 		try {
@@ -788,11 +841,24 @@ export function exhaustedPatterns(env: NodeJS.ProcessEnv = process.env): RegExp[
 	return patterns;
 }
 
+/**
+ * How far into a reply a provider notice is looked for.
+ *
+ * A provider that declines the work says so at the top of its reply. A child
+ * that reports "fixed the insufficient_quota handling" says it in the middle of
+ * a paragraph about the work, and ending a healthy run over that sentence was
+ * the cost of scanning the whole message.
+ */
+export const QUOTA_SCAN_LIMIT = 240;
+
 /** The pattern a tool-free assistant reply matches, when it is a quota notice. */
-export function quotaNotice(text: string, patterns: readonly RegExp[]): string | undefined {
+export function quotaNotice(text: string, patterns: readonly RegExp[], limit = QUOTA_SCAN_LIMIT): string | undefined {
 	if (!text.trim()) return undefined;
+	// A leading notice is the signal; the same words later are a description of
+	// one. The window keeps the check from reading a whole summary.
+	const window = text.slice(0, Math.max(0, limit));
 	for (const pattern of patterns) {
-		const match = pattern.exec(text);
+		const match = pattern.exec(window);
 		if (match) return match[0];
 	}
 	return undefined;

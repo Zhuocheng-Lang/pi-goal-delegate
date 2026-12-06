@@ -275,6 +275,15 @@ export function writesOutsideReadOnly(tools: string | undefined): boolean {
 	return entries.some((entry) => !READ_ONLY_TOOLS.has(entry));
 }
 
+/** The refusal a second shared-tree writer reads, whichever run holds the tree. */
+function writerRefusal(holder: string, root: string): string {
+	return [
+		`Shared tree already being written by ${holder} in ${root}.`,
+		"Two children editing one checkout interleave their edits, and the second starts on top of the first child's uncommitted work.",
+		'Start this run with worktree: true, give it a read-only allowlist (tools: "read,grep,find,ls"), or pass options.allowSharedWrite: true to accept interleaved edits.',
+	].join("\n");
+}
+
 /** The checkout a directory belongs to: its Git root, or the directory itself. */
 function checkoutRoot(cwd: string): string {
 	const root = repositoryRoot(cwd);
@@ -395,6 +404,15 @@ export class RunRegistry {
 	private readonly handles = new Map<string, RunHandle>();
 	/** Starts admitted synchronously but not yet registered as handles. */
 	private reserved = 0;
+	/**
+	 * Checkout roots a start has claimed but whose handle does not exist yet.
+	 *
+	 * The writer guard reads `handles` and the records behind them, which is the
+	 * truth for a run that is already admitted. It says nothing about the two
+	 * starts that are in the middle of admitting right now, and those are the
+	 * ones a `Promise.all` fan-out produces.
+	 */
+	private readonly reservedWriters = new Set<string>();
 	private readonly claims = new Map<string, number>();
 	private readonly held = new Map<string, RunOutcome>();
 	private queue: RunOutcome[] = [];
@@ -458,21 +476,15 @@ export class RunRegistry {
 		// Two writers in one checkout do not conflict loudly: they interleave, and
 		// the second child starts on top of the first one's uncommitted edits. The
 		// refusal costs no tokens; the collision costs the work.
-		const sharedWriter = this.sharedWriterRefusal(options);
+		const writerRoot = this.writerRootOf(options);
+		const sharedWriter = this.sharedWriterRefusal(writerRoot);
 		if (sharedWriter) throw new Error(sharedWriter);
-		const freeMb = minFreeMb();
-		if (freeMb > 0) {
-			const available = await availableMemoryMb();
-			if (available !== undefined && available < freeMb) {
-				throw new Error(
-					[
-						`Not enough free memory to admit a delegation: ${Math.round(available)} MB available, ${freeMb} MB required (PI_DELEGATE_MIN_FREE_MB).`,
-						"Wait for a run to settle, or lower PI_DELEGATE_MIN_FREE_MB.",
-					].join("\n"),
-				);
-			}
-		}
 		this.reserved += 1;
+		// The root is held for the window between this gate and the handle
+		// appearing in `handles`. Without it, two `Promise.all` starts that arrive
+		// together both pass the check, and the two writers it exists to refuse
+		// begin on the same checkout - the exact fan-out the guard is for.
+		if (writerRoot) this.reservedWriters.add(writerRoot);
 		// The reservation covers the window between the gate and the handle
 		// appearing in `handles`. Once it appears, `runningCount` counts the run:
 		// holding both would charge one run two slots for its whole inline window
@@ -482,8 +494,23 @@ export class RunRegistry {
 			if (!reserved) return;
 			reserved = false;
 			this.reserved -= 1;
+			if (writerRoot) this.reservedWriters.delete(writerRoot);
 		};
 		try {
+			// The memory probe awaits, so it runs after the slot is taken: before
+			// that, every start in a burst reads the same free memory and passes.
+			const freeMb = minFreeMb();
+			if (freeMb > 0) {
+				const available = await availableMemoryMb();
+				if (available !== undefined && available < freeMb) {
+					throw new Error(
+						[
+							`Not enough free memory to admit a delegation: ${Math.round(available)} MB available, ${freeMb} MB required (PI_DELEGATE_MIN_FREE_MB).`,
+							"Wait for a run to settle, or lower PI_DELEGATE_MIN_FREE_MB.",
+						].join("\n"),
+					);
+				}
+			}
 			return await this.startReserved(options, releaseReservation);
 		} finally {
 			releaseReservation();
@@ -491,17 +518,26 @@ export class RunRegistry {
 	}
 
 	/**
-	 * The refusal a shared-tree writer reads.
+	 * The checkout a start would write to, or undefined when it is not a writer.
 	 *
 	 * A run is a writer unless its tool allowlist is read-only. The comparison is
 	 * by Git root, not by string: `/p`, `/p/` and a subdirectory of the same
 	 * repository are the same checkout.
 	 */
-	private sharedWriterRefusal(options: StartOptions): string | undefined {
+	private writerRootOf(options: StartOptions): string | undefined {
 		if (options.worktree || options.allowSharedWrite) return undefined;
 		if (!writesOutsideReadOnly(options.tools)) return undefined;
-		const cwd = options.cwd ?? this.host.cwd;
-		const root = checkoutRoot(cwd);
+		return checkoutRoot(options.cwd ?? this.host.cwd);
+	}
+
+	/**
+	 * The refusal a shared-tree writer reads.
+	 */
+	private sharedWriterRefusal(root: string | undefined): string | undefined {
+		if (!root) return undefined;
+		// A start that has not produced a handle yet is the same refusal as one
+		// that has: the caller's remedy does not depend on which of the two it hit.
+		if (this.reservedWriters.has(root)) return writerRefusal("a delegation admitted moments ago", root);
 		for (const handle of this.handles.values()) {
 			if (isTerminal(handle.status)) continue;
 			const spec = readSpecFile(handle.runId);
@@ -509,11 +545,7 @@ export class RunRegistry {
 			if (spec.worktree) continue;
 			if (!writesOutsideReadOnly(spec.tools)) continue;
 			if (checkoutRoot(spec.cwd) !== root) continue;
-			return [
-				`Shared tree already being written by ${handle.runId} in ${root}.`,
-				"Two children editing one checkout interleave their edits, and the second starts on top of the first child's uncommitted work.",
-				"Start this run with worktree: true, give it a read-only allowlist (tools: \"read,grep,find,ls\"), or pass options.allowSharedWrite: true to accept interleaved edits.",
-			].join("\n");
+			return writerRefusal(handle.runId, root);
 		}
 		return undefined;
 	}
@@ -541,8 +573,11 @@ export class RunRegistry {
 			request: options.request,
 			contextMode: options.contextMode,
 			writeForkSession: options.writeForkSession,
-			model: options.model ?? this.host.parentModel,
-			modelSource: options.model ? "explicit" : this.host.parentModel ? "inherited" : "default",
+			// The session's model is a fallback, not a choice: it travels beside the
+			// caller's value so a resume can inherit the previous run's model first.
+			model: options.model,
+			parentModel: this.host.parentModel,
+			modelSource: options.model ? "explicit" : "default",
 			// Omitted means omitted: a resume inherits the previous run's thinking
 			// level and cwd rather than silently taking this session's.
 			thinking: options.thinking,

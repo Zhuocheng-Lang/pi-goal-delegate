@@ -475,9 +475,9 @@ test("worker: a cancelled run does not start the completion gate", () => {
 	assert.equal(result, undefined, "no verdict is recorded for a claim the run had already lost");
 });
 
-test("worker: an expired deadline does not run the completion gate", () => {
+test("worker: a spent budget does not run the completion gate", () => {
 	// `sleep 30` would hold the check for half a minute after the run had already
-	// spent its budget; the gate is bounded by the deadline it runs under.
+	// spent its budget; the gate is bounded by the budget it runs under.
 	const started = Date.now();
 	const { summary } = runWorker(
 		{
@@ -486,12 +486,32 @@ test("worker: an expired deadline does not run the completion gate", () => {
 				{ event: "call_tool", name: "delegate_complete", params: { summary: "a late claim" } },
 			],
 		},
-		{ verify: { command: "sleep 30" }, deadline: Date.now() - 1000 },
+		// Admitted with a deadline already behind it: no active budget exists at
+		// all, so the gate is refused instead of spending a check nobody can use.
+		{ verify: { command: "sleep 30" }, createdAt: Date.now(), deadline: Date.now() - 1000 },
 	);
 	const claim = summary.transcript.find((entry) => entry.event === "call_tool:delegate_complete");
 	assert.equal(claim.returned[0].isError, true);
-	assert.match(claim.returned[0].content[0].text, /deadline has already passed/i);
+	assert.match(claim.returned[0].content[0].text, /active budget is spent/i);
 	assert.ok(Date.now() - started < 10_000, "the gate was not started at all");
+});
+
+test("worker: a wall-clock deadline that a suspend already passed still runs the gate", () => {
+	// A host that slept for two hours left a healthy run whose absolute deadline
+	// is in the past and whose active budget is untouched. The gate is spent
+	// against the budget - the same number of minutes of work - so it runs.
+	const { summary } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "work that finished after a suspend" } },
+			],
+		},
+		{ verify: { command: "true" }, createdAt: Date.now() - 7_200_000, deadline: Date.now() - 6_000_000, timeoutMinutes: 60 },
+	);
+	const claim = summary.transcript.find((entry) => entry.event === "call_tool:delegate_complete");
+	assert.equal(claim.returned[0].isError, undefined, "the claim is not refused");
+	assert.equal(claim.returned[0].terminate, true, "the completion is recorded");
 });
 
 test("worker: steering is queued as steer at turn_start, not deferred until settle", () => {

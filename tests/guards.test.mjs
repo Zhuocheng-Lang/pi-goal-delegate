@@ -87,9 +87,9 @@ test("mutations: a porcelain report keeps the status columns and names renames",
 	assert.deepEqual(porcelainEntries(""), []);
 });
 
-test("mutations: a directory that is not a repository reports nothing, and does not throw", (t) => {
+test("mutations: a directory that is not a repository reports nothing, and does not throw", async (t) => {
 	const plain = tempDir(t, "mutations-plain");
-	const snapshot = snapshotWorkspace(plain);
+	const snapshot = await snapshotWorkspace(plain);
 	// A directory outside Git answers with no repository rather than an error.
 	if (!snapshot.repo) {
 		assert.deepEqual(snapshot.entries, []);
@@ -97,15 +97,15 @@ test("mutations: a directory that is not a repository reports nothing, and does 
 	}
 });
 
-test("mutations: the report names HEAD, the index, changed files and untracked files", { skip: !hasGit }, (t) => {
+test("mutations: the report names HEAD, the index, changed files and untracked files", { skip: !hasGit }, async (t) => {
 	const repo = repoWithCommit(t, "mutations-report");
-	const before = snapshotWorkspace(repo);
+	const before = await snapshotWorkspace(repo);
 	assert.ok(before.head, "HEAD is readable");
 	assert.ok(before.indexTree, "the index tree is readable");
 
 	writeFileSync(join(repo, "tracked.txt"), "edited\n");
 	writeFileSync(join(repo, "untracked.txt"), "new\n");
-	const edited = mutationReport(before, snapshotWorkspace(repo));
+	const edited = mutationReport(before, await snapshotWorkspace(repo));
 	assert.equal(edited.headMoved, false);
 	assert.equal(edited.indexChanged, false, "an unstaged edit leaves the index tree alone");
 	assert.deepEqual(edited.changedFiles, ["tracked.txt"]);
@@ -113,22 +113,22 @@ test("mutations: the report names HEAD, the index, changed files and untracked f
 	assert.equal(mutationsObserved(edited), true);
 
 	gitIn(repo, "add", "tracked.txt");
-	const staged = mutationReport(before, snapshotWorkspace(repo));
+	const staged = mutationReport(before, await snapshotWorkspace(repo));
 	assert.equal(staged.indexChanged, true, "a staged change moves the index tree");
 
 	gitIn(repo, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "edited");
-	const committed = mutationReport(before, snapshotWorkspace(repo));
+	const committed = mutationReport(before, await snapshotWorkspace(repo));
 	assert.equal(committed.headMoved, true);
 	assert.notEqual(committed.headBefore, committed.headAfter);
 });
 
-test("mutations: a snapshot cut at its entry limit says so", { skip: !hasGit }, (t) => {
+test("mutations: a snapshot cut at its entry limit says so", { skip: !hasGit }, async (t) => {
 	const repo = repoWithCommit(t, "mutations-truncate");
 	for (let index = 0; index < 8; index += 1) writeFileSync(join(repo, `file-${index}.txt`), "x");
-	const before = snapshotWorkspace(repo, { limit: 3 });
+	const before = await snapshotWorkspace(repo, { limit: 3 });
 	assert.equal(before.truncated, true);
 	assert.equal(before.entries.length, 3);
-	const report = mutationReport(before, snapshotWorkspace(repo, { limit: 3 }));
+	const report = mutationReport(before, await snapshotWorkspace(repo, { limit: 3 }));
 	assert.equal(report.truncated, true);
 });
 
@@ -450,10 +450,20 @@ test("guard: a reply that merely mentions a limit is not a quota notice", () => 
 	assert.equal(quotaNotice("You have reached your monthly limit. Please upgrade.", patterns), "reached your monthly limit");
 	assert.equal(quotaNotice("I raised the rate limit in the config and reran the job.", patterns), undefined);
 	assert.equal(quotaNotice("", patterns), undefined);
+	// A leading notice is read; the same words late in a summary are a report
+	// about one, and ending a healthy run over that sentence was the cost of
+	// scanning the whole message.
+	const late = `${"Work continued. ".repeat(30)}quota exceeded on the second provider, which I then routed around.`;
+	assert.equal(quotaNotice(late, patterns), undefined, "a mention past the notice window is not a notice");
+
 	// A custom pattern replaces the defaults, and a broken one is skipped.
-	const custom = exhaustedPatterns({ PI_DELEGATE_EXHAUSTED_PATTERNS: "budget denied,[unclosed" });
+	// Separators are newlines and semicolons: a comma belongs to a quantifier.
+	const custom = exhaustedPatterns({ PI_DELEGATE_EXHAUSTED_PATTERNS: "budget denied;[unclosed" });
 	assert.equal(custom.length, 1);
 	assert.equal(quotaNotice("budget denied for this project", custom), "budget denied");
+	const quantified = exhaustedPatterns({ PI_DELEGATE_EXHAUSTED_PATTERNS: "quota {1,3}spent" });
+	assert.equal(quantified.length, 1, "a quantifier survives the separator");
+	assert.equal(quotaNotice("quota spent", quantified), "quota spent");
 });
 
 test("guard: a child whose reply has a tool call is not a quota notice", (t) => {

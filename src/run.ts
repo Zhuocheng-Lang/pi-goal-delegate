@@ -11,15 +11,18 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import {
 	activeStall,
 	addUsage,
+	backstopGraceMsFromEnv,
 	budgetSummary,
 	buildGoalPrompt,
 	emptyActiveClock,
+	emptyAwakeClock,
+	noteAwake,
 	formatCost,
 	MAX_MAX_TURNS,
 	MAX_TIMEOUT_MINUTES,
@@ -34,6 +37,7 @@ import {
 	formatUsage,
 	isTerminal,
 	type ActiveClock,
+	type AwakeClock,
 	MAX_WAIT_MS,
 	parentBudgetVerdict,
 	PROTOCOL_TOOLS,
@@ -104,6 +108,7 @@ import {
 	createWorktree,
 	exportWorktreeIntegration,
 	removeSealedWorktree,
+	removeWorktree,
 	worktreeCleanupEnabled,
 	type WorktreeIntegration,
 	type WorktreeRef,
@@ -277,6 +282,16 @@ export interface StartRequest {
 	/** A parent run's deadline, which a nested run may not exceed. */
 	parentDeadline?: number;
 	model?: string;
+	/**
+	 * The delegating session's own model, used only when the caller named none and
+	 * no resume supplied one.
+	 *
+	 * It is a separate field on purpose. Pre-filling `model` with it made a resume
+	 * look like an explicit choice, so the previous run's model was silently
+	 * replaced by the parent's and the child session's prompt cache prefix
+	 * changed with it.
+	 */
+	parentModel?: string;
 	modelSource: RunSpec["modelSource"];
 	/** Omitted when the caller did not choose: a resume inherits the previous run's. */
 	thinking?: string;
@@ -398,6 +413,10 @@ interface Runtime {
 	lastProgressAt: number;
 	/** Active time: what the deadline is measured on. */
 	clock: ActiveClock;
+	/** Awake time: the backstop clock, which advances while the run is silent. */
+	awake: AwakeClock;
+	/** Awake time the run may hold past its active budget. */
+	backstopGraceMs: number;
 	/** The workspace as admission found it, so the seal can report what changed. */
 	snapshot?: WorkspaceSnapshot;
 	/** When the child tree's CPU was last read, for progress evidence. */
@@ -561,7 +580,7 @@ async function seal(runtime: Runtime, handle: RunHandle): Promise<RunOutcome> {
 
 	// What the run changed, measured after the child and its tree are gone. This
 	// is the evidence a shared-tree run never had.
-	const mutations = runtime.snapshot ? mutationReport(runtime.snapshot, snapshotWorkspace(runtime.spec.cwd)) : undefined;
+	const mutations = runtime.snapshot ? mutationReport(runtime.snapshot, await snapshotWorkspace(runtime.spec.cwd)) : undefined;
 	if (status === "complete" && mutations) {
 		// preserveIndex: a shared-tree run that committed to the parent's index left
 		// the parent's next commit carrying work it never reviewed.
@@ -832,17 +851,51 @@ function planContext(request: StartRequest, paths: RunPaths): ContextPlan {
 		const session = request.writeForkSession?.(paths.dir);
 		return { mode: "fork", reason: `api:${capture.api || "unknown"}`, ...(session ? { session } : {}) };
 	}
-	// The capture is copied into the run directory and pinned there: the parent
-	// may make another request before this child finishes, and the child must
-	// splice the payload its parent actually paid to cache.
-	const capturePath = join(paths.dir, "exact-capture.json");
-	writeFileSync(capturePath, JSON.stringify(capture), { mode: 0o600 });
 	// The protocol tools and the four delegation tools are never in an exact
 	// child's list: the parent's own payload omits the first two (the RFC's
 	// point), and an exact child never delegates again.
 	const blocked = new Set<string>([...PROTOCOL_TOOLS, "delegate_start", "delegate_status", "delegate_send", "delegate_cancel"]);
 	const allow = payloadTools(capture.payload).filter((name) => !blocked.has(name));
+	if (allow.length === 0) {
+		// A payload whose tool list was all protocol tools leaves nothing to run.
+		// The exact prompt promises a JSON completion instead of delegate_complete,
+		// which a child with no tools at all can still give - but it cannot work.
+		const session = request.writeForkSession?.(paths.dir);
+		return { mode: "fork", reason: "no-tools", ...(session ? { session } : {}) };
+	}
+	// The capture is copied into the run directory and pinned there: the parent
+	// may make another request before this child finishes, and the child must
+	// splice the payload its parent actually paid to cache. It is written after
+	// the decision, so a refused exact run leaves no pinned copy behind.
+	const capturePath = join(paths.dir, "exact-capture.json");
+	writeFileSync(capturePath, JSON.stringify(capture), { mode: 0o600 });
 	return { mode: "exact", capturePath, facts: captureFacts(capture), allow };
+}
+
+/**
+ * Undo the parts of admission that reached the filesystem before it failed.
+ *
+ * A failed admission must not leave a checkout, a pinned capture, or a run
+ * directory that no record points at: the next reader of the record root counts
+ * those bytes, and `git worktree list` keeps reporting a checkout forever.
+ * Every step is best-effort - the caller is already throwing the real error, and
+ * a cleanup failure must not replace it.
+ */
+function discardAdmission(paths: RunPaths, worktree: WorktreeRef | undefined): void {
+	if (worktree) {
+		try {
+			// The checkout was created seconds ago and is clean, which is the only
+			// tree this conservative removal will accept.
+			removeWorktree(worktree);
+		} catch {
+			// leave it to git worktree prune; the directory removal below still runs
+		}
+	}
+	try {
+		rmSync(paths.dir, { recursive: true, force: true });
+	} catch {
+		// a directory another process just removed is not a failure
+	}
 }
 
 /** The extra environment an exact child needs, empty for every other mode. */
@@ -963,6 +1016,23 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number, sourceP
 					await cancelRun(runtime, handle, "no_progress");
 					return;
 				}
+				// The backstop. Active time cannot fire while a child sits in one call
+				// that neither streams nor burns CPU, so a run like that would hold its
+				// slot forever. Awake time advances on this tick whether the run said
+				// anything or not, and it is charged with host sleep removed, so the
+				// only thing this can end is a run that is really there and really idle.
+				const awakeMs = noteAwake(runtime.awake);
+				const awakeLimit = Math.max(0, budgetLimits(runtime.spec).maxActiveMs ?? 0) + runtime.backstopGraceMs;
+				if (awakeMs > awakeLimit && !runtime.killReason) {
+					runtime.killDetail = [
+						`The run produced no evidence for ${formatDuration(awakeMs)} of awake time, past its ${formatDuration(awakeLimit)} backstop.`,
+						"The active budget is not spent: a blocked call does not spend it. Reading the child log shows what it is waiting on.",
+						"Raise PI_DELEGATE_BACKSTOP_GRACE_MS, or resume with a narrower goal.",
+					].join(" · ");
+					runtime.onProgress?.(progress, "timeout", handle.runId);
+					await cancelRun(runtime, handle, "timeout");
+					return;
+				}
 				// The parent's share of the budget: the same limits the child
 				// enforces, plus a grace, so this is a runaway net rather than a
 				// second, tighter budget. Time here is active time, which is why a
@@ -1046,6 +1116,15 @@ export function startSpecDigest(request: StartRequest): string {
 		resumeFrom: request.resumeFrom,
 		worktree: request.worktree,
 		baseRef: request.baseRef,
+		// Every option that changes what the child is, or what the seal will
+		// accept, belongs here: a retry that flipped one of these with the same key
+		// would otherwise be answered with the first run's handle and outcome.
+		contextMode: request.contextMode,
+		verifyJson: request.verifyJson,
+		preserveIndex: request.preserveIndex,
+		expectChanges: request.expectChanges,
+		allowSharedWrite: request.allowSharedWrite,
+		parentActiveTools: request.parentActiveTools,
 	};
 	return createHash("sha256").update(canonicalJson(inputs), "utf8").digest("hex");
 }
@@ -1165,6 +1244,13 @@ export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 	// the request digest has to describe the child that will exist.
 	const request: StartRequest = { ...inheritFromResume(incoming) };
 	request.thinking = request.thinking ?? request.defaultThinking ?? "off";
+	// The session's model is the last resort, after the caller's choice and the
+	// resumed run's own: filling it in earlier made "inherited" mean two
+	// different things and cost a resumed child its prompt cache.
+	if (request.model === undefined && request.parentModel) {
+		request.model = request.parentModel;
+		request.modelSource = "inherited";
+	}
 	const runId = newRunId();
 	// The caller's idempotency key is claimed before anything is created. A
 	// retried script that reached this line twice must not start two children,
@@ -1190,24 +1276,30 @@ export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 		throw new Error(`context: "${request.contextMode}" cannot be combined with resumeFrom: a resumed session already carries its own context.`);
 	}
 	const baseCwd = request.cwd ?? request.sessionCwd ?? process.cwd();
-	// The worktree comes first: it decides the child's cwd, and the spec records
-	// where it is. A repository that cannot give one is an admission failure, not
-	// a silent fall back to the shared tree.
-	let worktree: WorktreeRef | undefined;
-	if (request.worktree) {
-		const previous = request.resumeFrom && isRunId(request.resumeFrom) ? readSpecFile(request.resumeFrom) : undefined;
-		// A resumed run continues in the checkout it already has: a second one
-		// would start from the same base and lose the edits in the first.
-		worktree = previous?.worktree && existsSync(previous.worktree.path)
-			? previous.worktree
-			: createWorktree(runId, baseCwd, { baseRef: request.baseRef });
-	}
-	const cwd = worktree?.path ?? baseCwd;
 	const paths = runPaths(runId);
 	ensureRunDir(paths);
-	// Context comes after the run directory exists: both a pinned capture and a
-	// materialized fork are files inside it.
-	const context = planContext(request, paths);
+	// Both of these are admission artifacts and both can fail: the context plan
+	// needs the run directory for its pinned capture or materialized fork, and the
+	// checkout decides the child's cwd. A failure in either must leave nothing
+	// behind - the run was never admitted, and a stale checkout or capture would
+	// outlive the attempt it belonged to.
+	let worktree: WorktreeRef | undefined;
+	let context: ContextPlan;
+	try {
+		context = planContext(request, paths);
+		if (request.worktree) {
+			const previous = request.resumeFrom && isRunId(request.resumeFrom) ? readSpecFile(request.resumeFrom) : undefined;
+			// A resumed run continues in the checkout it already has: a second one
+			// would start from the same base and lose the edits in the first.
+			worktree = previous?.worktree && existsSync(previous.worktree.path)
+				? previous.worktree
+				: createWorktree(runId, baseCwd, { baseRef: request.baseRef });
+		}
+	} catch (error) {
+		discardAdmission(paths, worktree);
+		throw error;
+	}
+	const cwd = worktree?.path ?? baseCwd;
 	const resumeSession = context.session ?? resolveResume(request.resumeFrom);
 	// An exact child runs the parent's tool list from the captured payload; the
 	// protocol tools are deliberately not in it, so a completion is a JSON answer
@@ -1248,13 +1340,15 @@ export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 		resolveDone,
 		lastProgressAt: Date.now(),
 		clock: emptyActiveClock({ stallMs: stallMsFromEnv(), gapLimitMs: maxGapMsFromEnv() }),
+		awake: emptyAwakeClock(),
+		backstopGraceMs: backstopGraceMsFromEnv(),
 		lastCpuScanAt: 0,
 	};
 
 	// The workspace as admission sees it. For a fresh checkout that is the base,
 	// so everything the seal reports is the child's work; for a shared tree it is
 	// what was already there, so the report does not blame the child for it.
-	runtime.snapshot = snapshotWorkspace(cwd);
+	runtime.snapshot = await snapshotWorkspace(cwd);
 
 	const handle: RunHandle = {
 		runId,
@@ -1643,13 +1737,29 @@ export function formatOutcome(outcome: RunOutcome): string {
  * actual observed usage is usable where a general paragraph is not.
  */
 export function transitionHints(outcome: RunOutcome): string[] {
-	const resume = (options: string) =>
-		`delegate_start({ goal: <the same goal>, options: { resumeFrom: ${JSON.stringify(outcome.runId)}, ${options} } })`;
+	/**
+	 * The exact `delegate_start` call that continues this run.
+	 *
+	 * `context` is the note the child reads, and it is a TOP-LEVEL parameter.
+	 * Inside `options` the same name is the context mode (`fresh`, `fork`,
+	 * `exact`), so an answer written there is refused as an invalid mode - which
+	 * is exactly what the first version of this hint told the model to do.
+	 */
+	const resume = (extra: { context?: string; options?: Record<string, string | number> } = {}) => {
+		const parts: string[] = [];
+		if (extra.context !== undefined) parts.push(`context: ${extra.context}`);
+		const options = [
+			`resumeFrom: ${JSON.stringify(outcome.runId)}`,
+			...Object.entries(extra.options ?? {}).map(([key, value]) => `${key}: ${value}`),
+		];
+		parts.push(`options: { ${options.join(", ")} }`);
+		return `delegate_start({ goal: <the same goal>, ${parts.join(", ")} })`;
+	};
 	switch (outcome.status) {
 		case "blocked":
 			// `Needs:` is printed above the hints: repeating it here would say the
 			// same thing twice under two different labels.
-			return ["", `Next: put the answer in \`context\` and continue the same child session: ${resume('context: "<the answer>"')}`];
+			return ["", `Next: put the answer in \`context\` and continue the same child session: ${resume({ context: '"<the answer>"' })}`];
 		case "unverified": {
 			const failed = outcome.verification;
 			const tail = failed?.output?.trim();
@@ -1669,14 +1779,14 @@ export function transitionHints(outcome: RunOutcome): string[] {
 			} else if (outcome.gate) {
 				lines.push(`Gate: ${outcome.gate}.`);
 			}
-			lines.push(`Next: fix what the gate found, then repair with a fresh budget against the same session: ${resume("")}`);
+			lines.push(`Next: fix what the gate found, then repair with a fresh budget against the same session: ${resume()}`);
 			return lines;
 		}
 		case "no_progress": {
 			return [
 				"",
 				`Breaker: ${outcome.summary}`,
-				`Next: narrow the goal or split it into smaller runs. Restarting the same goal reaches the same breaker; continuing the same session: ${resume('context: "<what to change>"')}`,
+				`Next: narrow the goal or split it into smaller runs. Restarting the same goal reaches the same breaker; continuing the same session: ${resume({ context: '"<what to change>"' })}`,
 			];
 		}
 		case "limit":
@@ -1686,8 +1796,8 @@ export function transitionHints(outcome: RunOutcome): string[] {
 			const wall = ` · ${formatDuration(outcome.durationMs)} of ${outcome.timeoutMinutes ?? "?"} minutes`;
 			const next =
 				outcome.status === "limit"
-					? resume("maxTurns: " + Math.min(MAX_MAX_TURNS, outcome.maxTurns * 2))
-					: resume("timeoutMinutes: " + Math.min(MAX_TIMEOUT_MINUTES, Math.max(1, Math.round((outcome.timeoutMinutes ?? 60) * 2))));
+					? resume({ options: { maxTurns: Math.min(MAX_MAX_TURNS, outcome.maxTurns * 2) } })
+					: resume({ options: { timeoutMinutes: Math.min(MAX_TIMEOUT_MINUTES, Math.max(1, Math.round((outcome.timeoutMinutes ?? 60) * 2))) } });
 			return [
 				"",
 				`Budget: ${cap}${cost}${wall}`,
@@ -1802,6 +1912,8 @@ export async function attachRun(
 		resolveDone,
 		lastProgressAt: Date.now(),
 		clock: emptyActiveClock({ stallMs: stallMsFromEnv(), gapLimitMs: maxGapMsFromEnv() }),
+		awake: emptyAwakeClock(),
+		backstopGraceMs: backstopGraceMsFromEnv(),
 		lastCpuScanAt: 0,
 		context: { mode: spec.contextMode ?? "fresh" },
 	};
