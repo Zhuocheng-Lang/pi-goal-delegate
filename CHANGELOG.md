@@ -4,6 +4,150 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+Contract, containment, and runtime hardening from `pi-subagents` and
+`pi-durable-subagents`, as specified in
+[`docs/rfcs/0001-contract-hardening-from-subagents.md`](docs/rfcs/0001-contract-hardening-from-subagents.md).
+Every change is additive at the call site: an existing `delegate_start` call keeps
+working, and the new behavior is enforced where the old one was silently wrong.
+
+### Added
+
+- **Idempotent starts and sends.** `options.request` and
+  `delegate_send({ request })` claim a caller-chosen key with `O_EXCL`: a retried
+  `codemode` script gets the run (or the message) the first attempt made, and the
+  same key with different inputs is a `request-conflict` instead of a second child.
+  Claims live in `<delegateRoot>/requests/` and are pruned with their run.
+- **Steering receipts.** The child writes `inbox.ack.json` after it queues a
+  message, so `delegate_send` answers `delivered`, `queued`, or `missed` instead of
+  a blanket `ok: true`, and `inboxCount` reports unread messages rather than lines
+  ever written.
+- **Transition hints.** Every outcome prints the one useful next action for its
+  status: the exact `resumeFrom` call for `blocked`, the gate's exit and output tail
+  for `unverified`, the breaker reason for `no_progress`, and observed usage against
+  the cap for `limit` and `timeout`.
+- **`options.context: "fresh" | "fork" | "exact"`.** `fork` materializes this
+  session's effective context (latest compaction summary plus what it kept, minus
+  delegation bookkeeping) as `<runDir>/fork-session.jsonl`. `exact` pins the last
+  provider payload the session sent and splices the child's conversation onto it, so
+  the provider's prompt cache hits; it degrades to a fork with a recorded reason
+  when there is no capture or the api cannot be spliced. `RunOutcome.exact` records
+  the decision, the capture hash, its age, and the first request's cache ratio.
+- **`src/mutations.ts`.** A run's outcome now carries `mutations`: HEAD before and
+  after, whether the index moved, changed and untracked files, and whether the list
+  was truncated. Every probe runs with `-c core.fsmonitor=false`.
+- **Gate controls.** `options.preserveIndex`, `options.expectChanges`, and
+  `options.verifyJson` downgrade a completion the host can disprove, and
+  `outcome.gate` names why.
+- **One writer per checkout.** `RunRegistry.start` refuses a second live writer in
+  the same Git root, naming the holder and recommending `worktree: true`, a
+  read-only allowlist, or `options.allowSharedWrite: true`.
+- **`options.baseRef`** for worktrees, validated before the checkout exists, and
+  `sourceDirtyPaths` / `overlappingDirtyPaths` so a patch that lands on the caller's
+  own edits is named.
+- **Worktree seal facts.** `integration.captured`, `patchBytes`, `patchSha256`,
+  `unmergedCommits`, and `keptBranchTip`. A captured checkout is force-removed under
+  cleanup; the branch survives only while it holds a commit the base does not.
+- **Real disk accounting.** Checkout bytes count toward `PI_DELEGATE_MAX_BYTES` and
+  `/delegate doctor`, bounded at 10,000 entries per checkout; the plan reports
+  checkouts it could not finish walking.
+- **`PI_DELEGATE_MIN_FREE_MB`** admission gate, off by default, reading Linux
+  `MemAvailable`, macOS `vm_stat`, or Windows `FreeVirtualMemory`.
+- **Child-side model and quota guards.** The worker proves `ctx.model` matches
+  `spec.model` before turn 1 (`model-unavailable`), and a tool-free reply matching
+  `PI_DELEGATE_EXHAUSTED_PATTERNS` ends the run as `quota-exhausted` instead of
+  becoming a turn.
+- **`src/watch.ts`, `/delegate inspect`, and a `delegate:activity` event.** The
+  child's `child.jsonl` renders with Pi's own message and tool components in a
+  full-screen overlay (`s` steer, `x` cancel, `q` close), with a formatted-log
+  fallback when those surfaces are missing. The dock is installed once per session
+  and redrawn with `tui.requestRender()`. `pi.events` carries
+  `{ sessionId, busy, live, costUsd }` on every state change and at shutdown.
+- **`tests/chaos.test.mjs`.** Real `pi`, `supervisor.mjs`, and `worker.ts` offline
+  against the `pi-ai` faux provider, with a killed parent, a capped stream, a
+  soft-quota reply, a leaking gate, a request race, and a sealed dirty-worktree
+  prune. The run home is copied to `tests/.chaos-evidence/` when an invariant fails.
+
+### Changed
+
+- **Deadlines measure active time.** `contract.ts`, `worker.ts`, and `run.ts` use a
+  monotonic clock advanced by events, log growth, and CPU progress under an open
+  tool call, with each gap clamped. A host suspend no longer kills a healthy run,
+  and `RunProgress.stalled` reports a silent deadlock after
+  `PI_DELEGATE_STALL_MS` instead of leaving it indistinguishable from a long build.
+- **A resume inherits the contract.** `model`, `thinking`, `tools`, `isolated`,
+  `verify`, `resultSchema`, `cwd`, and `worktree` come from the previous run's
+  `spec.json` when the caller omits them, which is also what keeps the child
+  session's prompt cache valid.
+- **Verification gates are contained.** Both the child-side and parent-side gate run
+  detached with a `PI_DELEGATE_RUN=<runId>:verify:<side>:<attempt>` tag and are
+  fenced on every exit path. A gate that leaks a descendant is not a pass.
+- **`skills/delegate/SKILL.md` is 2.5 KB instead of 8.3 KB.** The status table and
+  the recovery steps moved into the tool outputs, where the run id and the observed
+  usage are known.
+- **`/delegate` gains `inspect`**, and its footer dock keeps its position in the
+  widget stack.
+
+### Fixed
+
+- **The child launcher works from a standalone Bun binary.** A virtual bundle entry
+  (`/$bunfs/...`, `B:/~BUN/...`) is recognized, the supervisor is started with
+  `BUN_BE_BUN=1`, and the flag is removed before the child is spawned.
+  `PI_DELEGATE_NODE_COMMAND` names a real runtime when one exists.
+- **Pi surfaces are probed before use.** A missing execution surface registers
+  nothing and says exactly what is missing; a missing UI surface costs only the native
+  watch view.
+- **Cross-platform process tables and identity.** macOS reads `ps`, Windows reads a
+  CIM snapshot with creation-guarded termination, and record writes retry a
+  transient Windows sharing conflict and remove their temporary file on failure.
+- **A message to a finished run is answered as `missed`** instead of being appended
+  to an inbox nobody reads.
+- **The recovery hints are callable.** The `blocked` and `no_progress` hints put
+  the answer in `options.context`, which is the context mode, so the recommended
+  `delegate_start` call threw. The answer now travels in the top-level `context`
+  and the option bag carries only `resumeFrom` and the budget.
+- **A silent run still ends.** Removing the wall-clock deadline timer left nothing
+  watching a child that sits in one call without streaming or burning CPU: the
+  active clock does not advance, so the budget never fires and the run held its
+  slot forever. A parent-side backstop measures awake time with host sleep removed
+  and ends the run as `timeout` past `PI_DELEGATE_BACKSTOP_GRACE_MS` (default five
+  minutes) over its active budget.
+- **A resume keeps the model it was started with.** The delegating session's model
+  was pre-filled into the request, so `inheritFromResume` saw an explicit choice and
+  silently replaced the previous run's model, invalidating the child session's prompt
+  cache. Precedence is now caller, then resumed run, then session model.
+- **A verify gate reports the containment it proved.** The gate root's identity was
+  read after `close`, when the pid was already gone, so the fence had no group
+  handle and a leaked grandchild was invisible on platforms without a tag scan. The
+  identity is captured while the shell is alive.
+- **The child completion gate is measured against active time.** A host suspend left
+  a healthy run whose absolute deadline had passed, and its completion was refused
+  for a budget it had never spent.
+- **The mutation report is a difference, not a listing.** A checkout that was already
+  dirty when the run was admitted had those paths attributed to the run, so a run
+  that changed nothing passed `expectChanges`.
+- **Two writers cannot both be admitted to one checkout.** The shared-tree guard read
+  only admitted handles, so the two starts a `Promise.all` fan-out issues together
+  both passed. The admission slot now holds the checkout root. The free-memory gate
+  also moved after the slot, where it can no longer be passed by a whole burst.
+- **A descendant edge is proved by creation time.** A reused pid whose
+  `ParentProcessId` still named the dead parent was walked into the tree; Windows
+  keeps that field, so a stranger could be killed by the fence.
+- **A quota notice is a leading notice.** The child's quota guard scanned the whole
+  reply, so a summary that mentioned `insufficient_quota` ended a healthy run, and an
+  exact child's completion JSON could be read as one.
+- **Smaller corrections.** The start digest covers every option that changes the
+  child (`context`, `verifyJson`, `preserveIndex`, `expectChanges`,
+  `allowSharedWrite`, inherited tools); a zero-byte request claim is taken over
+  instead of failing forever; a refused exact plan leaves no worktree or run
+  directory behind and degrades to a fork when the captured payload has no usable
+  tool; `baseRef` is passed with `--end-of-options`; the custom quota patterns are
+  separated by newline or semicolon so a quantifier survives; `/delegate send` no
+  longer prefixes a missed message with "Sent to"; the watch overlay memoizes its
+  rendered items, disposes the components it builds, and needs a second `x` to
+  cancel a live run.
+
 ## [0.3.2] - 2026-12-02
 
 ### Changed
@@ -100,6 +244,7 @@ keeps working.
   hoisting, the inline default, the `goal_wait` text, and the `onProgress`
   contract.
 
+[0.4.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.1
 

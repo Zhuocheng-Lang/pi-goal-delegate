@@ -13,3 +13,6 @@ coverage/
 
 # Editor and OS noise
 .DS_Store
+
+# Kept automatically by tests/chaos.test.mjs when an invariant fails
+tests/.chaos-evidence/
