@@ -126,6 +126,19 @@ export async function runVerification(request: VerifyRequest): Promise<Verificat
 	}
 
 	const pid = child.pid;
+	// The gate root's identity is read here, while the shell is certainly alive.
+	// Read after `close`, the pid is already gone and the record proves nothing:
+	// the group handle would be empty and the fence would have to guess, so a
+	// grandchild that outlived its shell on a platform without a tag scan was
+	// invisible. A one-shot read is enough - the fence re-reads starts before
+	// every signal, so a recycled pid is still refused.
+	if (pid) {
+		const identity = processIdentity(pid);
+		if (identity) {
+			identities = [identity];
+			if (platform !== "win32") groups = [{ pgid: pid, since: identity.start }];
+		}
+	}
 	const settle = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
 		const accumulate = (chunk: Buffer) => {
 			if (output.length > OUTPUT_LIMIT * 4) return;
@@ -185,17 +198,6 @@ export async function runVerification(request: VerifyRequest): Promise<Verificat
 
 	exitCode = timedOut ? null : settle.code;
 	exitSignal = settle.signal;
-
-	// The gate root's identity, captured before the fence so a recycled pid can
-	// never be blamed on this gate. A one-shot read is enough: the pid exists
-	// until the fence ends it.
-	if (pid) {
-		const identity = processIdentity(pid);
-		if (identity) {
-			identities = [identity];
-			if (platform !== "win32") groups = [{ pgid: pid, since: identity.start }];
-		}
-	}
 
 	// Escape the surviving tree before measuring it: a fence that kills nothing
 	// still proves the tree is gone, and a fence that finds survivors reports them.
