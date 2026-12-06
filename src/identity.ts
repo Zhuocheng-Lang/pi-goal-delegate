@@ -313,7 +313,16 @@ function windowsTable(): ProcEntry[] {
 }
 
 let tableCache: { at: number; rows: ProcEntry[] } | undefined;
-const TABLE_CACHE_MS = 250;
+/**
+ * How long one table read is reused.
+ *
+ * The read is a process start on macOS and about half a second of PowerShell on
+ * Windows, and the callers that accept staleness are the ones watching a run:
+ * a two-second-old table is inside a ten-minute stall window. Windows gets the
+ * longer window because its read is the expensive one. Every liveness and fence
+ * decision asks for a fresh table and is unaffected.
+ */
+const TABLE_CACHE_MS = process.platform === "win32" ? 2000 : 250;
 
 /** Clear the short-lived table cache. Tests use it; a fence does not need to. */
 export function resetProcessTableCache(): void {
@@ -452,8 +461,14 @@ export function descendantsOf(roots: readonly ProcessIdentity[], options: { fres
 		const pid = queue.shift() as number;
 		if (seen.has(pid)) continue;
 		seen.add(pid);
+		const parentStart = byPid.get(pid)?.start;
 		for (const child of byParent.get(pid) ?? []) {
 			if (child.state === "Z" || child.state === "X") continue;
+			// A ppid edge is a claim about the past, and the start times are the only
+			// proof of it. Windows keeps ParentProcessId pointing at a pid after that
+			// process dies, so once the number is reused a stranger created before
+			// the parent appears as its child - and would be killed by the fence.
+			if (parentStart !== undefined && child.start < parentStart) continue;
 			queue.push(child.pid);
 		}
 	}
