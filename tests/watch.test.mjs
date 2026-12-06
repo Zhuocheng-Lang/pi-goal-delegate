@@ -133,8 +133,16 @@ test("watch: the overlay offers steering, cancel, and close", () => {
 	overlay.handleInput("\u001b");
 	assert.deepEqual(seen.steer, ["use node 22"], "Esc drops the message");
 
+	// Cancelling a live run is irreversible, so the first press arms it.
 	overlay.handleInput("x");
-	assert.equal(seen.cancelled, 1);
+	assert.equal(seen.cancelled, 0, "one press does not cancel");
+	assert.match(overlay.render(80).join("\n"), /x again to cancel/);
+	overlay.handleInput("t");
+	assert.equal(seen.cancelled, 0, "another key disarms the cancel");
+
+	overlay.handleInput("x");
+	overlay.handleInput("x");
+	assert.equal(seen.cancelled, 1, "the second press cancels");
 	overlay.handleInput("q");
 	assert.equal(seen.closed, 1);
 });

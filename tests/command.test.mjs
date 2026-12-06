@@ -563,7 +563,10 @@ test("/delegate inspect opens the watch overlay when the TUI provides one", asyn
 	const rendered = overlay.component.render(90).join("\n");
 	assert.match(rendered, new RegExp(handle.runId));
 	assert.match(rendered, /s steer · x cancel · q close/);
-	// x cancels the run the view is showing.
+	// x arms the cancel and the second x performs it: one keystroke must not end
+	// a run that took twenty minutes.
+	overlay.component.handleInput("x");
+	assert.equal(registry.get(handle.runId)?.outcome, undefined, "the first press only arms the cancel");
 	overlay.component.handleInput("x");
 	await waitFor(() => registry.get(handle.runId)?.outcome !== undefined, { label: "the cancel from the view" });
 	assert.equal(registry.get(handle.runId)?.outcome?.status, "aborted");

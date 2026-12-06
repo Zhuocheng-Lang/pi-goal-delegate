@@ -436,16 +436,18 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		}
 		const result = await registry.send(runId, text);
 		pane(ctx);
+		// "Sent" is a claim about delivery, so a missed message is not announced
+		// with it: the run had already ended and nothing was written.
 		const delivery =
 			result.delivery === "delivered"
-				? "The child has already queued it."
+				? `Sent to ${runId}. The child has already queued it.`
 				: result.delivery === "queued"
-					? "The child reads it at its next turn start."
-					: "The run had already ended, so nothing was written.";
+					? `Sent to ${runId}. The child reads it at its next turn start.`
+					: `Not sent to ${runId}: the run had already ended, so nothing was written.`;
 		emitTo(
 			ctx,
-			result.ok ? `Sent to ${runId}. ${delivery}` : `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
-			result.ok ? "info" : "error",
+			result.ok ? delivery : `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
+			result.ok && result.delivery !== "missed" ? "info" : result.ok ? "warning" : "error",
 		);
 	};
 

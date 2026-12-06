@@ -149,6 +149,19 @@ export interface WatchOverlayOptions {
 }
 
 /**
+ * A stable key for one transcript item.
+ *
+ * The log is re-read on every render, so the objects are new each time; what
+ * does not change is what the item says. A tool call is identified by its call
+ * id, and an assistant message by its text, which is what the cache is for.
+ */
+function itemKey(item: TranscriptItem): string {
+	if (item.kind === "assistant") return `assistant:${item.text}`;
+	if (item.kind === "note") return `note:${item.text}`;
+	return `tool:${item.toolCallId || item.toolName}:${item.result?.isError ? "error" : "ok"}`;
+}
+
+/**
  * The full-screen watch view.
  *
  * Keys: `s` starts a steering message (Enter sends, Esc cancels the message),
@@ -161,6 +174,18 @@ export class WatchOverlay {
 	private steer: string | undefined;
 	private message = "";
 	private disposed = false;
+	/**
+	 * Rendered lines per item, so a live view does not rebuild every component
+	 * on every frame.
+	 *
+	 * The log is re-read on each render and only the last few items change, but a
+	 * component per item per frame is a new markdown parse per item per frame -
+	 * once a tick, for the whole transcript. The key is the item's own content,
+	 * so an unchanged message keeps its lines and a new one gets new ones.
+	 */
+	private readonly rendered = new Map<string, { width: number; lines: string[] }>();
+	/** The first `x` arms the cancel; the second one performs it. */
+	private cancelArmed = false;
 
 	constructor(options: WatchOverlayOptions) {
 		this.options = options;
@@ -172,7 +197,9 @@ export class WatchOverlay {
 		const lines: string[] = [];
 		const status = this.options.status?.();
 		lines.push(clamp(`delegate watch · ${this.options.runId}${status ? ` · ${status}` : ""}`, width));
-		lines.push(clamp("s steer · x cancel · q close", width));
+		lines.push(
+			clamp(this.cancelArmed ? "x again to cancel · Esc keeps the run · q close" : "s steer · x cancel · q close", width),
+		);
 		lines.push("");
 		if (this.steer !== undefined) {
 			lines.push(clamp(`steer> ${this.message}${this.message ? "" : "(type, Enter sends, Esc cancels)"}`, width));
@@ -188,41 +215,67 @@ export class WatchOverlay {
 		const components = this.options.components;
 		if (!components?.AssistantMessageComponent) return undefined;
 		const lines: string[] = [];
+		const live = new Set<string>();
 		for (const item of items) {
+			const key = itemKey(item);
+			live.add(key);
+			const cached = this.rendered.get(key);
+			if (cached && cached.width === width) {
+				lines.push(...cached.lines);
+				continue;
+			}
+			let itemLines: string[];
 			try {
-				if (item.kind === "assistant") {
-					const component = new components.AssistantMessageComponent(
-						{ role: "assistant", content: [{ type: "text", text: item.text }] },
-						true,
-						components.getMarkdownTheme?.(),
-					);
-					lines.push(...component.render(width), "");
-					continue;
-				}
-				if (item.kind === "tool" && components.ToolExecutionComponent) {
-					const component = new components.ToolExecutionComponent(
-						item.toolName,
-						item.toolCallId || "call",
-						item.args,
-						undefined,
-						undefined,
-						this.options.tui,
-						this.options.cwd,
-					);
-					component.updateResult?.({
-						content: item.result?.content ?? [],
-						isError: item.result?.isError ?? false,
-					});
-					lines.push(...component.render(width));
-					continue;
-				}
-				if (item.kind === "note") lines.push(clamp(`! ${item.text}`, width));
+				itemLines = this.renderItem(item, width);
 			} catch {
 				// One component that cannot draw must not take the whole view down.
-				lines.push(...renderTranscriptText([item], width));
+				itemLines = renderTranscriptText([item], width);
+			}
+			this.rendered.set(key, { width, lines: itemLines });
+			lines.push(...itemLines);
+		}
+		// Items that scrolled out of the window are not coming back to this view.
+		for (const key of [...this.rendered.keys()]) if (!live.has(key)) this.rendered.delete(key);
+		return lines;
+	}
+
+	/** One item through the native component for its kind. */
+	private renderItem(item: TranscriptItem, width: number): string[] {
+		const components = this.options.components;
+		if (item.kind === "assistant" && components?.AssistantMessageComponent) {
+			const component = new components.AssistantMessageComponent(
+				{ role: "assistant", content: [{ type: "text", text: item.text }] },
+				true,
+				components.getMarkdownTheme?.(),
+			);
+			try {
+				return [...component.render(width), ""];
+			} finally {
+				component.dispose?.();
 			}
 		}
-		return lines;
+		if (item.kind === "tool" && components?.ToolExecutionComponent) {
+			const component = new components.ToolExecutionComponent(
+				item.toolName,
+				item.toolCallId || "call",
+				item.args,
+				undefined,
+				undefined,
+				this.options.tui,
+				this.options.cwd,
+			);
+			try {
+				component.updateResult?.({
+					content: item.result?.content ?? [],
+					isError: item.result?.isError ?? false,
+				});
+				return [...component.render(width)];
+			} finally {
+				component.dispose?.();
+			}
+		}
+		if (item.kind === "note") return [clamp(`! ${item.text}`, width)];
+		return renderTranscriptText([item], width);
 	}
 
 	/** Keyboard: the view's own keys, and text entry while steering. */
@@ -253,18 +306,28 @@ export class WatchOverlay {
 			return;
 		}
 		if (data === "x") {
-			this.options.onCancel();
+			// Cancelling a live run is the one irreversible key here: the first
+			// press arms it and says so, and Esc or any other key disarms.
+			if (this.cancelArmed) {
+				this.cancelArmed = false;
+				this.options.onCancel();
+				return;
+			}
+			this.cancelArmed = true;
 			return;
 		}
+		this.cancelArmed = false;
 		if (data === "q" || data === "\u001b") this.options.done();
 	}
 
 	invalidate(): void {
-		// The view re-reads the log on every render: nothing to cache.
+		// The log is re-read on every render; only the rendered lines are cached,
+		// and those are keyed by the item they were made from.
 	}
 
 	dispose(): void {
 		this.disposed = true;
+		this.rendered.clear();
 	}
 
 	get isDisposed(): boolean {
