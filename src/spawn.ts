@@ -25,7 +25,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -251,10 +251,25 @@ export function claimStartRequest(key: string, specDigest: string, runId: string
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
 				return { kind: "conflict", record: undefined, detail: `cannot claim ${path}: ${String(error)}` };
 			}
+			// The claim is created with O_EXCL and written afterwards. A process that
+			// died between those two steps left a zero-byte file that no run backs;
+			// reporting it as an unreadable conflict made the caller's key unusable
+			// for good, so an empty (or vanished) record is taken over instead.
+			let size = -1;
+			try {
+				size = statSync(path).size;
+			} catch {
+				size = -1;
+			}
+			if (size <= 0) {
+				writeJsonOrThrow(path, record);
+				return { kind: "claimed", record };
+			}
 			const existing = readJson<StartRequestRecord>(path);
 			if (existing.kind !== "ok") {
-				// A record that cannot be read cannot be compared: retrying is the
-				// only safe advice, because starting a second child may be a duplicate.
+				// A record with bytes that cannot be read cannot be compared: retrying
+				// is the only safe advice, because starting a second child may be a
+				// duplicate of the one it names.
 				return { kind: "conflict", record: undefined, detail: `the request record ${path} is unreadable (${existing.kind})` };
 			}
 			if (existing.value.specDigest !== specDigest) {

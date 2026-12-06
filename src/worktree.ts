@@ -179,7 +179,9 @@ export function createWorktree(runId: string, cwd: string, options: CreateWorktr
 	const requested = options.baseRef?.trim() || "HEAD";
 	// Validated before the checkout exists: a typo in baseRef must fail admission,
 	// not leave a branch pointing at the wrong commit.
-	const resolved = git(["rev-parse", "--verify", `${requested}^{commit}`], repo);
+	// `--end-of-options` so a ref that begins with a dash is read as a revision
+	// rather than as an option to rev-parse.
+	const resolved = git(["rev-parse", "--verify", "--end-of-options", `${requested}^{commit}`], repo);
 	if (!resolved.ok || !resolved.stdout) {
 		throw new Error(`worktree: baseRef ${requested} is not a commit in ${repo}: ${resolved.stderr || "unknown error"}`);
 	}
