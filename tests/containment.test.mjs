@@ -23,6 +23,7 @@ import {
 	containmentVerdict,
 	observability,
 	observabilityFor,
+	procfsAvailable,
 	probeGroup,
 	probePid,
 	verifyGone,
@@ -49,9 +50,14 @@ test("containment: how much of the tree a platform exposes", () => {
 	// macOS reads the whole table with ps -E, including environments: identity,
 	// tag scan and descendant walk all work there.
 	assert.equal(observabilityFor("darwin"), "full");
-	// Linux is full when procfs reads, and never claims a view it cannot make.
-	assert.notEqual(observabilityFor("linux"), "none");
-	assert.equal(observabilityFor(/** @type {NodeJS.Platform} */ (process.platform)), observability());
+	// Linux reads procfs: identity, tags, the descendant walk and groups.
+	assert.equal(observabilityFor("linux"), "full");
+	assert.equal(observabilityFor(/** @type {NodeJS.Platform} */ ("aix")), "none", "an unknown platform claims nothing");
+	// The host may claim less than its platform class: a Linux whose procfs
+	// cannot be read reports "none" rather than a view it did not make. Every
+	// other platform answers exactly as its class does, because only Linux has
+	// a probe that can fail.
+	assert.equal(observability(), process.platform === "linux" && !procfsAvailable() ? "none" : observabilityFor());
 });
 
 test("containment: a live pid reads alive and a reaped pid reads gone", async () => {

@@ -41,14 +41,28 @@ export type Probe = "alive" | "gone" | "unknown";
  */
 export type Observability = "full" | "partial" | "none";
 
+/**
+ * What a platform offers, before this host is asked.
+ *
+ * The answer is a property of the platform, not of the machine running the
+ * caller: asking about Linux from macOS returned "none" because the probe read
+ * this host's /proc, which says that macOS cannot observe a Linux tree. The
+ * host probe belongs in `observability()`, which is what a run records.
+ */
 export function observabilityFor(platform: NodeJS.Platform = process.platform): Observability {
-	if (platform === "linux") return procfsAvailable() ? "full" : "none";
-	if (platform === "darwin") return "full";
+	if (platform === "linux" || platform === "darwin") return "full";
 	if (platform === "win32") return "partial";
 	return "none";
 }
 
+/**
+ * What this host can actually observe: its platform's view, minus a failed
+ * probe. Only Linux has a probe that can fail, and a Linux without a readable
+ * procfs has no table at all - claiming the view anyway is how "no observation
+ * found a survivor" gets confused with "no observation was possible".
+ */
 export function observability(): Observability {
+	if (process.platform === "linux" && !procfsAvailable()) return "none";
 	return observabilityFor();
 }
 
