@@ -115,6 +115,42 @@ export function auditResultSchema(schema: Record<string, unknown>): string | und
 	return undefined;
 }
 
+/** What a `verify` command's stdout proved, when it was asked for JSON. */
+export type VerifyOutput =
+	| { ok: true; value: unknown }
+	| { ok: false; error: string };
+
+/**
+ * Read a verify command's stdout as the structured result.
+ *
+ * `verifyJson` exists because the best proof a gate produces is often the JSON
+ * it prints: a count, a hash, a list of ids. Parsing that value is stronger than
+ * a summary written by the child about it, and it costs one parse.
+ *
+ * Malformed JSON and a value that does not satisfy `resultSchema` are refused
+ * here, so the caller can report `unverified` instead of passing an unchecked
+ * value to an orchestrator.
+ */
+export function parseVerifyOutput(stdout: string | undefined, schema?: Record<string, unknown>): VerifyOutput {
+	const text = (stdout ?? "").trim();
+	if (!text) return { ok: false, error: "the verify command printed nothing on stdout, so no JSON result could be read" };
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch (error) {
+		return { ok: false, error: `the verify command's stdout is not JSON: ${String(error).slice(0, 300)}` };
+	}
+	if (!schema) return { ok: true, value };
+	let valid = false;
+	try {
+		valid = Value.Check(schema as never, value);
+	} catch (error) {
+		return { ok: false, error: `the result schema could not be evaluated against the verify output: ${String(error).slice(0, 300)}` };
+	}
+	if (!valid) return { ok: false, error: `the verify output does not satisfy the result schema. ${describeSchemaErrors(schema, value)}` };
+	return { ok: true, value };
+}
+
 /**
  * A bounded, actionable account of why a value failed its schema.
  *

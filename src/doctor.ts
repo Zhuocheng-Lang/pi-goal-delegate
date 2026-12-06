@@ -24,7 +24,7 @@ import { formatDuration, isTerminal, MAX_MAX_LIVE, MAX_TIMEOUT_MINUTES, SPEC_ENV
 import { observability, supportsFence } from "./identity.ts";
 import { maxCostUsd, maxLive, type RunRegistry } from "./registry.ts";
 import { scanRetention } from "./retention.ts";
-import { delegateRoot, piCommand } from "./spawn.ts";
+import { isStandaloneBunHost, isVirtualBundleEntry, delegateRoot, piCommand } from "./spawn.ts";
 import { gitAvailable } from "./worktree.ts";
 
 export type CheckLevel = "ok" | "warn" | "fail";
@@ -176,18 +176,24 @@ function checkLauncher(): DoctorCheck {
 			hint: "set PI_DELEGATE_PI_COMMAND (or PI_DELEGATE_PI_ENTRY) to the command that starts Pi",
 		};
 	}
-	if (entry && !existsSync(entry)) {
+	// A standalone binary is its own entry: argv[1] is a virtual bundle path that
+	// no filesystem check can resolve. Reporting it as a missing file was the
+	// complaint; it is named as what it is instead.
+	const virtualEntry = process.argv[1] ? isVirtualBundleEntry(process.argv[1]) : false;
+	if (entry && !existsSync(entry) && !isVirtualBundleEntry(entry)) {
 		return {
 			name: "launcher",
 			level: "fail",
 			detail: "the Pi entry point does not exist: " + entry,
-			hint: "set PI_DELEGATE_PI_ENTRY to the JavaScript entry of this Pi install",
+			hint: "set PI_DELEGATE_PI_ENTRY to the JavaScript entry of this Pi install, or PI_DELEGATE_NODE_COMMAND to a Node.js runtime",
 		};
 	}
+	const shape = virtualEntry ? "standalone bundle (virtual entry)" : entry ? "script entry" : "packaged binary";
+	const bun = isStandaloneBunHost() ? " · BUN_BE_BUN=1 for the supervisor" : "";
 	return {
 		name: "launcher",
 		level: "ok",
-		detail: command + (entry ? " " + entry : "") + " · child runs in --mode json",
+		detail: command + (entry ? " " + entry : "") + " · " + shape + bun + " · child runs in --mode json",
 	};
 }
 

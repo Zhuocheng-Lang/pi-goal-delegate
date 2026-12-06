@@ -11,7 +11,9 @@
  *    owner elsewhere means this process only reads.
  */
 
+import { execFile } from "node:child_process";
 import { closeSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
 	attenuationRefusal,
@@ -39,11 +41,14 @@ import {
 	startRun,
 	type RunHandle,
 	type RunOutcome,
+	type SendOptions,
+	type SendResult,
 	type StartRequest,
 } from "./run.ts";
 import { delegateRoot, readJson, runPaths, value, writeJsonAtomic, type RunPaths } from "./spawn.ts";
 import { identityAlive, probePid, processIdentity, type ProcessIdentity } from "./identity.ts";
 import { pruneRunRecords, type PruneResult } from "./retention.ts";
+import { repositoryRoot } from "./worktree.ts";
 
 /**
  * Read a bounded positive integer from the environment.
@@ -61,6 +66,66 @@ function boundedEnv(raw: string | undefined, fallback: number, min: number, max:
 /** How many delegations this session may keep live at once. */
 export function maxLive(env: NodeJS.ProcessEnv = process.env): number {
 	return boundedEnv(env.PI_DELEGATE_MAX_LIVE, DEFAULT_MAX_LIVE, 1, MAX_MAX_LIVE);
+}
+
+/**
+ * Free memory an admission must leave available, in MB. 0 disables the gate.
+ *
+ * A child is another Pi process with another model stream; starting one on a
+ * machine with 40 MB free does not fail, it swaps everything else out. Off by
+ * default, because a threshold that is wrong for a host kills healthy work.
+ */
+export function minFreeMb(env: NodeJS.ProcessEnv = process.env): number {
+	return boundedEnv(env.PI_DELEGATE_MIN_FREE_MB, 0, 0, 1_000_000);
+}
+
+/**
+ * Available memory in MB, measured by the platform that is running.
+ *
+ * Linux reads MemAvailable from /proc/meminfo; macOS sums the free, inactive and
+ * speculative pages of vm_stat; Windows reports FreeVirtualMemory through CIM,
+ * which is commit headroom rather than the standby page cache `os.freemem()`
+ * sees. A platform that cannot answer returns undefined, and an undefined answer
+ * never refuses an admission: an unmeasured gate is not a failed gate.
+ */
+export async function availableMemoryMb(): Promise<number | undefined> {
+	try {
+		if (process.platform === "linux") {
+			const info = await readFile("/proc/meminfo", "utf8");
+			const match = /^MemAvailable:\s+(\d+)\s+kB$/mu.exec(info);
+			return match ? Number(match[1]) / 1024 : undefined;
+		}
+		if (process.platform === "darwin") {
+			const stdout: string = await runCommand("vm_stat", [], 5000);
+			const page = Number(/page size of (\d+) bytes/u.exec(stdout)?.[1] ?? 0);
+			if (!(page > 0)) return undefined;
+			const pages = ["free", "inactive", "speculative"].reduce((sum, name) => {
+				const value = Number(new RegExp(`Pages ${name}:\\s+(\\d+)`, "u").exec(stdout)?.[1] ?? 0);
+				return sum + (Number.isFinite(value) ? value : 0);
+			}, 0);
+			return (pages * page) / 1024 / 1024;
+		}
+		if (process.platform === "win32") {
+			const script =
+				"(Get-CimInstance Win32_OperatingSystem | Select-Object -ExpandProperty FreeVirtualMemory)";
+			const stdout = await runCommand("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], 8000);
+			const kb = Number(stdout.trim());
+			return Number.isFinite(kb) && kb > 0 ? kb / 1024 : undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+/** Run one command and return its stdout as text. */
+function runCommand(command: string, args: readonly string[], timeout: number): Promise<string> {
+	return new Promise<string>((resolveCommand, rejectCommand) => {
+		execFile(command, [...args], { timeout, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+			if (error) rejectCommand(error);
+			else resolveCommand(typeof stdout === "string" ? stdout : String(stdout ?? ""));
+		});
+	});
 }
 
 /** The default cumulative spend cap, in USD. 0 disables it. */
@@ -110,6 +175,22 @@ export interface StartOptions {
 	resumeFrom?: string;
 	/** Give the child its own git worktree. */
 	worktree?: boolean;
+	/** The ref the worktree starts from. Defaults to HEAD. */
+	baseRef?: string;
+	/** A shared-tree run must leave the parent's git index as it found it. */
+	preserveIndex?: boolean;
+	/** A shared-tree run must be shown to have changed something. */
+	expectChanges?: boolean;
+	/** The verify command's stdout is the structured result. */
+	verifyJson?: boolean;
+	/** Accept a second writer in the same checkout. */
+	allowSharedWrite?: boolean;
+	/** A caller-chosen idempotency key for this start. */
+	request?: string;
+	/** How the child shares this session's context. */
+	contextMode?: "fresh" | "fork" | "exact";
+	/** Writes the parent's effective context into a run directory. */
+	writeForkSession?: (runDir: string) => string | undefined;
 	/** Cumulative spend cap in USD. Defaults to PI_DELEGATE_MAX_COST_USD. */
 	maxCostUsd?: number;
 	resultSchema?: Record<string, unknown>;
@@ -168,6 +249,36 @@ function combineContainment(outcomes: readonly RunOutcome[]): ContainmentVerdict
 	if (verdicts.includes("leaked")) return "leaked";
 	if (verdicts.includes("unproven")) return "unproven";
 	return "gone";
+}
+
+/** Tools that cannot change a checkout. A run restricted to these is not a writer. */
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+/**
+ * Whether a tool allowlist may write.
+ *
+ * An unset allowlist is the full tool set, which writes. An additive list
+ * (`+write`) names a tool the child gains, so it writes unless the addition is
+ * itself read-only. A subtractive list (`-write`) takes a tool away from an
+ * otherwise full set, which still writes.
+ */
+export function writesOutsideReadOnly(tools: string | undefined): boolean {
+	const trimmed = tools?.trim();
+	if (!trimmed) return true;
+	const entries = trimmed.split(",").map((entry) => entry.trim()).filter(Boolean);
+	if (entries.length === 0) return true;
+	if (entries.every((entry) => entry.startsWith("-"))) return true;
+	if (entries.every((entry) => entry.startsWith("+"))) {
+		return entries.some((entry) => !READ_ONLY_TOOLS.has(entry.slice(1)));
+	}
+	if (entries.some((entry) => entry.startsWith("+") || entry.startsWith("-"))) return true;
+	return entries.some((entry) => !READ_ONLY_TOOLS.has(entry));
+}
+
+/** The checkout a directory belongs to: its Git root, or the directory itself. */
+function checkoutRoot(cwd: string): string {
+	const root = repositoryRoot(cwd);
+	return canonicalDirectory(root ?? cwd);
 }
 
 const DELIVERY_WINDOW_MS = 150;
@@ -344,6 +455,23 @@ export class RunRegistry {
 		if (this.runningCount + this.reserved >= live) {
 			throw new Error(this.admissionRefusal(live));
 		}
+		// Two writers in one checkout do not conflict loudly: they interleave, and
+		// the second child starts on top of the first one's uncommitted edits. The
+		// refusal costs no tokens; the collision costs the work.
+		const sharedWriter = this.sharedWriterRefusal(options);
+		if (sharedWriter) throw new Error(sharedWriter);
+		const freeMb = minFreeMb();
+		if (freeMb > 0) {
+			const available = await availableMemoryMb();
+			if (available !== undefined && available < freeMb) {
+				throw new Error(
+					[
+						`Not enough free memory to admit a delegation: ${Math.round(available)} MB available, ${freeMb} MB required (PI_DELEGATE_MIN_FREE_MB).`,
+						"Wait for a run to settle, or lower PI_DELEGATE_MIN_FREE_MB.",
+					].join("\n"),
+				);
+			}
+		}
 		this.reserved += 1;
 		// The reservation covers the window between the gate and the handle
 		// appearing in `handles`. Once it appears, `runningCount` counts the run:
@@ -362,6 +490,34 @@ export class RunRegistry {
 		}
 	}
 
+	/**
+	 * The refusal a shared-tree writer reads.
+	 *
+	 * A run is a writer unless its tool allowlist is read-only. The comparison is
+	 * by Git root, not by string: `/p`, `/p/` and a subdirectory of the same
+	 * repository are the same checkout.
+	 */
+	private sharedWriterRefusal(options: StartOptions): string | undefined {
+		if (options.worktree || options.allowSharedWrite) return undefined;
+		if (!writesOutsideReadOnly(options.tools)) return undefined;
+		const cwd = options.cwd ?? this.host.cwd;
+		const root = checkoutRoot(cwd);
+		for (const handle of this.handles.values()) {
+			if (isTerminal(handle.status)) continue;
+			const spec = readSpecFile(handle.runId);
+			if (!spec) continue;
+			if (spec.worktree) continue;
+			if (!writesOutsideReadOnly(spec.tools)) continue;
+			if (checkoutRoot(spec.cwd) !== root) continue;
+			return [
+				`Shared tree already being written by ${handle.runId} in ${root}.`,
+				"Two children editing one checkout interleave their edits, and the second starts on top of the first child's uncommitted work.",
+				"Start this run with worktree: true, give it a read-only allowlist (tools: \"read,grep,find,ls\"), or pass options.allowSharedWrite: true to accept interleaved edits.",
+			].join("\n");
+		}
+		return undefined;
+	}
+
 	private async startReserved(options: StartOptions, releaseReservation: () => void): Promise<RunHandle> {
 		const onProgress = options.onProgress;
 		const request: StartRequest = {
@@ -378,11 +534,21 @@ export class RunRegistry {
 			verify: options.verify,
 			resumeFrom: options.resumeFrom,
 			worktree: options.worktree,
+			baseRef: options.baseRef,
+			preserveIndex: options.preserveIndex,
+			expectChanges: options.expectChanges,
+			verifyJson: options.verifyJson,
+			request: options.request,
+			contextMode: options.contextMode,
+			writeForkSession: options.writeForkSession,
 			model: options.model ?? this.host.parentModel,
 			modelSource: options.model ? "explicit" : this.host.parentModel ? "inherited" : "default",
-			thinking: options.thinking ?? this.host.thinking,
+			// Omitted means omitted: a resume inherits the previous run's thinking
+			// level and cwd rather than silently taking this session's.
+			thinking: options.thinking,
+			defaultThinking: this.host.thinking,
 			tools: options.tools,
-			cwd: options.cwd ?? this.host.cwd,
+			cwd: options.cwd,
 			sessionCwd: this.host.cwd,
 			scope: options.scope ?? "session",
 			sessionId: this.host.sessionId,
@@ -542,12 +708,14 @@ export class RunRegistry {
 	 * start. There is no pipe in either direction, which is why this works across
 	 * a /reload and across processes without any of them holding a handle.
 	 */
-	send(runId: string, text: string): { ok: boolean; error?: string } {
+	async send(runId: string, text: string, options: SendOptions = {}): Promise<SendResult> {
 		const handle = this.handles.get(runId);
 		if (handle && isTerminal(handle.status)) {
-			return { ok: false, error: `the run has already settled (${handle.status})` };
+			// A settled run will never read another line; saying so is the answer,
+			// and it is not an error: the caller asked the right question.
+			return { ok: true, runId, delivery: "missed", seq: null };
 		}
-		return sendToRun(runId, text);
+		return sendToRun(runId, text, options);
 	}
 
 	/** Reclaim disk from records this session has finished with. */

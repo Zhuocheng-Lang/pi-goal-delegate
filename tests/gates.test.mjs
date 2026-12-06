@@ -196,7 +196,13 @@ test("gates: an admitted run does not hold its admission slot twice", async (t) 
 	const first = await waitFor(() => registry.list()[0], { label: "the first run to be admitted" });
 	reapTagged(t, first.runId);
 
-	const second = await registry.start({ goal: "use the other slot", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	const second = await registry.start({
+		goal: "use the other slot",
+		maxTurns: 5,
+		timeoutMinutes: 5,
+		inlineSettleMs: 0,
+		allowSharedWrite: true,
+	});
 	reapTagged(t, second.runId);
 	assert.equal(registry.list().length, 2, "two live runs fit a limit of two");
 	await registry.cancelRuns({ runIds: [first.runId, second.runId], graceMs: 0 });
@@ -295,18 +301,35 @@ test("gates: a steer message reaches the run and the child reads it", async (t) 
 	reapTagged(t, handle.runId);
 	await waitFor(() => handle.progress.turns > 0, { label: "the run to start" });
 
-	assert.equal(registry.send(handle.runId, "use the other parser").ok, true);
+	const sent = await registry.send(handle.runId, "use the other parser", { request: "steer-1", ackMs: 0 });
+	assert.equal(sent.ok, true);
+	assert.equal(sent.delivery, "queued", "fake-pi writes no receipt, so the message is queued, not delivered");
+	assert.equal(sent.seq, 1);
 	assert.equal(inboxCount(handle.runId), 1);
 	assert.match(readFileSync(runPaths(handle.runId).inbox, "utf8"), /use the other parser/);
+
+	// The same request key with the same text is one message, not two.
+	const repeated = await registry.send(handle.runId, "use the other parser", { request: "steer-1", ackMs: 0 });
+	assert.equal(repeated.ok, true);
+	assert.equal(repeated.seq, 1, "a retry names the line the first attempt wrote");
+	assert.equal(inboxCount(handle.runId), 1, "and writes nothing new");
+	// The same key for different text is a conflict: answering it with "ok" would
+	// report somebody else's message as this one.
+	const conflict = await registry.send(handle.runId, "use the third parser", { request: "steer-1", ackMs: 0 });
+	assert.equal(conflict.ok, false);
+	assert.match(String(conflict.error), /request-conflict/);
 
 	// A settled run takes no more messages: the child is gone, so accepting one
 	// would be a message nobody ever reads.
 	await registry.cancelRuns({ runIds: [handle.runId], graceMs: 0 });
-	const refused = registry.send(handle.runId, "too late");
-	assert.equal(refused.ok, false);
-	assert.match(String(refused.error), /already settled/);
-	assert.equal(sendToRun("dl_nosuchrun0001", "hello").ok, false);
-	assert.equal(sendToRun(handle.runId, "   ").ok, false, "an empty message is not a message");
+	const missed = await registry.send(handle.runId, "too late");
+	assert.equal(missed.ok, true, "a message to a finished run is an answer, not a failure");
+	assert.equal(missed.delivery, "missed");
+	assert.equal(missed.seq, null, "nothing was written");
+	const missedDirect = await sendToRun(handle.runId, "too late again");
+	assert.equal(missedDirect.delivery, "missed");
+	assert.equal((await sendToRun("dl_nosuchrun0001", "hello")).ok, false);
+	assert.equal((await sendToRun(handle.runId, "   ")).ok, false, "an empty message is not a message");
 });
 
 test("gates: the child folds a parent's steer message into its next turn", async (t) => {
@@ -478,6 +501,7 @@ test("gates: delegate_status is a model-facing tool that claims nothing", async 
 		on() {},
 		getThinkingLevel: () => "off",
 		getActiveTools: () => ["codemode"],
+		setActiveTools() {},
 		sendMessage() {},
 	};
 	delegateExtension(pi);

@@ -14,9 +14,11 @@ import { open } from "node:fs/promises";
 import {
 	addUsage,
 	canonicalCallSignature,
+	noteActiveEvent,
 	noteIdleTurn,
 	noteToolCall,
 	noteToolResult,
+	type ActiveClock,
 	type BreakerVerdict,
 	type RunProgress,
 } from "./contract.ts";
@@ -61,9 +63,12 @@ function assistantText(message: Record<string, unknown>): string {
  *   message_update carries cumulative partial usage and would double count.
  * - compaction_end.result.usage is real spend, so it counts too.
  */
-export function foldEvent(progress: RunProgress, record: unknown): void {
+export function foldEvent(progress: RunProgress, record: unknown, clock?: ActiveClock): void {
 	const event = asRecord(record);
 	if (!event) return;
+	// Every record is evidence that the child is alive and working, and the two
+	// tool records are what tell the clock whether a tool call is open.
+	if (clock) noteActiveEvent(clock, event as { type?: unknown; toolCallId?: unknown; toolName?: unknown });
 	switch (event.type) {
 		case "session": {
 			progress.started = true;
@@ -130,11 +135,11 @@ export function foldEvent(progress: RunProgress, record: unknown): void {
 }
 
 /** Fold a complete record line. Returns false when the line is not JSON. */
-export function foldLine(progress: RunProgress, line: string): boolean {
+export function foldLine(progress: RunProgress, line: string, clock?: ActiveClock): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return true;
 	try {
-		foldEvent(progress, JSON.parse(trimmed) as JsonRecord);
+		foldEvent(progress, JSON.parse(trimmed) as JsonRecord, clock);
 		return true;
 	} catch {
 		return false;
@@ -150,13 +155,13 @@ export interface FoldResult {
 }
 
 /** Fold a whole event log, for a re-adopted run with no live tailer. */
-export function foldText(text: string, progress: RunProgress): FoldResult {
+export function foldText(text: string, progress: RunProgress, clock?: ActiveClock): FoldResult {
 	let lines = 0;
 	let malformed = 0;
 	for (const line of text.split("\n")) {
 		if (!line.trim()) continue;
 		lines += 1;
-		if (!foldLine(progress, line)) malformed += 1;
+		if (!foldLine(progress, line, clock)) malformed += 1;
 	}
 	return { progress, lines, malformed };
 }
@@ -179,17 +184,20 @@ export class LiveTail {
 	private readonly path: string;
 	private readonly readChunk: (path: string, start: number, end: number) => Promise<Buffer>;
 	readonly progress: RunProgress;
+	private readonly clock?: ActiveClock;
 
 	constructor(
 		path: string,
 		progress: RunProgress,
 		readChunk: (path: string, start: number, end: number) => Promise<Buffer>,
 		startOffset = 0,
+		clock?: ActiveClock,
 	) {
 		this.path = path;
 		this.progress = progress;
 		this.readChunk = readChunk;
 		this.offset = Math.max(0, startOffset);
+		this.clock = clock;
 	}
 
 	/** Read what arrived since the last call. */
@@ -206,7 +214,7 @@ export class LiveTail {
 		const parts = this.buffer.split("\n");
 		this.buffer = parts.pop() ?? "";
 		if (this.buffer.length > MAX_LINE) this.buffer = "";
-		for (const line of parts) foldLine(this.progress, line);
+		for (const line of parts) foldLine(this.progress, line, this.clock);
 		return { progress: this.progress, changed: true, bytes: this.offset };
 	}
 

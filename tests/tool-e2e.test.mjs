@@ -276,7 +276,9 @@ test("delegate_status mode any returns at the first settle", { timeout: 90_000 }
 	try {
 		const soon = await startRun(harness, "fixture goal that finishes");
 		process.env.PI_DELEGATE_FAKE = "nap";
-		const later = await startRun(harness, "fixture goal that naps");
+		// Two live writers in one checkout: this case is about the wait mode, so it
+		// accepts the shared tree explicitly.
+		const later = await startRun(harness, "fixture goal that naps", { allowSharedWrite: true });
 		await waitFor(() => napPids(later).length > 0, { label: "the napping child to start" });
 
 		const result = await harness.callTool("delegate_status", { runIds: [soon, later], mode: "any", waitMs: 20_000 });
@@ -340,8 +342,8 @@ test("delegate_cancel all stops every live run", { timeout: 90_000 }, async (t) 
 	const harness = await createHarness(t);
 	try {
 		process.env.PI_DELEGATE_FAKE = "nap";
-		const first = await startRun(harness, "fixture nap goal one", { maxTurns: 4 });
-		const second = await startRun(harness, "fixture nap goal two", { maxTurns: 4 });
+		const first = await startRun(harness, "fixture nap goal one");
+		const second = await startRun(harness, "fixture nap goal two", { allowSharedWrite: true });
 		await waitFor(() => napPids(first).length > 0 && napPids(second).length > 0, { label: "both children" });
 
 		const cancelled = await harness.callTool("delegate_cancel", { runIds: "all", graceMs: 0 });

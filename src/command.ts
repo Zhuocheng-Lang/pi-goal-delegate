@@ -14,6 +14,7 @@
  * against the session directory rather than this process's working directory.
  */
 
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { MAX_MAX_DEPTH, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
@@ -22,9 +23,34 @@ import { readTail } from "./events.ts";
 import { auditResultSchema } from "./result-schema.ts";
 import type { RunRegistry } from "./registry.ts";
 import { formatOutcome, type RunHandle } from "./run.ts";
+import { DelegateDock, WatchOverlay, fallbackView, type WatchComponents } from "./watch.ts";
 
 const STATUS_KEY = "delegate";
 const WIDGET_KEY = "delegate";
+
+/**
+ * The tail of the child's raw event log, read from the end.
+ *
+ * The view re-reads on every render, and a capped `child.jsonl` is 32 MiB: reading
+ * it whole to draw forty lines would allocate the whole log on every keystroke of
+ * the overlay.
+ */
+function readTailSync(path: string, bytes: number): string {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const size = fstatSync(fd).size;
+		const length = Math.min(size, Math.max(0, bytes));
+		if (length <= 0) return "";
+		const buffer = Buffer.alloc(length);
+		const read = readSync(fd, buffer, 0, length, size - length);
+		return buffer.subarray(0, read).toString("utf8");
+	} catch {
+		return "";
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
 /** Enough of the child stderr to show the last forty lines from the end. */
 const LOG_TAIL_BYTES = 64 * 1024;
 
@@ -34,6 +60,15 @@ export interface DelegateCommandOptions {
 	defaults: { maxTurns: number; timeoutMinutes: number; maxCostUsd?: number; maxDepth?: number };
 	/** The installation self-check, supplied by the extension that owns the tools. */
 	doctor?: (ctx: ExtensionCommandContext) => DoctorReport;
+	/**
+	 * Whether this Pi provides the native watch surfaces.
+	 *
+	 * A missing component costs the overlay, not the view: the command falls back
+	 * to the formatted text of the same log.
+	 */
+	uiAvailable?: () => boolean;
+	/** The native components the watch view renders with, when they exist. */
+	watchComponents?: () => WatchComponents | undefined;
 	/**
 	 * Where a session without a UI writes.
 	 *
@@ -69,7 +104,7 @@ const USAGE = [
 	"",
 	"Put -- on its own to end options when the goal itself contains --words.",
 	"",
-	"Other: /delegate list · /delegate read <id> · /delegate log <id> · /delegate send <id> <text> · /delegate cancel <id|prefix|all> · /delegate doctor",
+	"Other: /delegate list · /delegate read <id> · /delegate inspect <id|prefix> · /delegate log <id> · /delegate send <id> <text> · /delegate cancel <id|prefix|all> · /delegate doctor",
 ].join("\n");
 
 const KNOWN_FLAGS = new Set([
@@ -222,12 +257,21 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 	/** Every line this command prints, through the sink the host supplied. */
 	const emitTo = (ctx: ExtensionCommandContext, text: string, level: "info" | "warning" | "error" = "info"): void =>
 		emit(ctx, text, level, options.write);
+	/**
+	 * The dock: installed once, redrawn when its rows change.
+	 *
+	 * A widget installed again on every refresh is a new widget, and a new widget
+	 * is a new position: the delegate rows used to jump above and below another
+	 * extension's bar depending on how often a child happened to emit an event.
+	 */
+	const dock = new DelegateDock();
 	const pane = (ctx: ExtensionCommandContext) => {
 		try {
 			const registry = options.registryFor(ctx);
 			const lines = registry.lines();
 			ctx.ui.setStatus(STATUS_KEY, registry.statusLine());
-			ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined);
+			dock.install((key, content, widgetOptions) => ctx.ui.setWidget(key, content as never, widgetOptions as never), WIDGET_KEY, lines);
+			if (lines.length === 0) dock.clear((key, content) => ctx.ui.setWidget(key, content as never), WIDGET_KEY);
 		} catch {
 			// status and widgets are TUI-only
 		}
@@ -272,6 +316,52 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		const registry = options.registryFor(ctx);
 		const runId = targetRun(registry, target);
 		emitTo(ctx, runId ? (registry.describe(runId) ?? "No such run.") : "No matching run.");
+	};
+
+	/**
+	 * /delegate inspect: the child's own transcript, live.
+	 *
+	 * A full-screen overlay on a TUI, the formatted log everywhere else. Both read
+	 * the same files: the child's JSON event log, its compact control log and its
+	 * stderr. Nothing here writes to the run.
+	 */
+	const inspectTarget = async (ctx: ExtensionCommandContext, target: string) => {
+		const registry = options.registryFor(ctx);
+		const runId = targetRun(registry, target);
+		const handle: RunHandle | undefined = runId ? registry.get(runId) : undefined;
+		if (!handle || !runId) {
+			emitTo(ctx, "No matching run.", "error");
+			return;
+		}
+		const tuiAvailable = ctx.mode === "tui" && (options.uiAvailable?.() ?? false) && typeof ctx.ui.custom === "function";
+		if (!tuiAvailable) {
+			emitTo(ctx, fallbackView(handle.runDir));
+			return;
+		}
+		const components = options.watchComponents?.();
+		await ctx.ui.custom<unknown>(
+			(tui, _theme, _keybindings, done) =>
+				new WatchOverlay({
+					runId,
+					cwd: handle.runDir,
+					tui,
+					components,
+					readLog: () => readTailSync(join(handle.runDir, "child.jsonl"), LOG_TAIL_BYTES),
+					status: () => {
+						const current = registry.get(runId);
+						return current ? `${current.status} · ${current.progress.turns}/${current.maxTurns} turns` : undefined;
+					},
+					onSteer: (text) => {
+						void registry.send(runId, text).catch(() => undefined);
+					},
+					onCancel: () => {
+						void registry.cancelRuns({ runIds: [runId], graceMs: 3000 }).catch(() => undefined);
+					},
+					done: (result) => done(result),
+				}),
+			{ overlay: true },
+		);
+		pane(ctx);
 	};
 
 	/** /delegate log: the tail of the child stderr, read from the end. */
@@ -344,13 +434,17 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			emitTo(ctx, `No matching run: ${target}`, "error");
 			return;
 		}
-		const result = registry.send(runId, text);
+		const result = await registry.send(runId, text);
 		pane(ctx);
+		const delivery =
+			result.delivery === "delivered"
+				? "The child has already queued it."
+				: result.delivery === "queued"
+					? "The child reads it at its next turn start."
+					: "The run had already ended, so nothing was written.";
 		emitTo(
 			ctx,
-			result.ok
-				? `Sent to ${runId}. The child reads it at its next turn start.`
-				: `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
+			result.ok ? `Sent to ${runId}. ${delivery}` : `Could not send to ${runId}: ${result.error ?? "unknown error"}.`,
 			result.ok ? "info" : "error",
 		);
 	};
@@ -508,6 +602,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			const items = [
 				{ value: "list", label: "list", description: "Show delegations in this session" },
 				{ value: "read", label: "read", description: "Describe one run" },
+				{ value: "inspect", label: "inspect", description: "Watch one run's transcript live" },
 				{ value: "log", label: "log", description: "Tail the child output of one run" },
 				{ value: "send", label: "send", description: "Send a message to a running run" },
 				{ value: "cancel", label: "cancel", description: "Cancel runs" },
@@ -527,6 +622,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 				return;
 			}
 			if (first === "read") return describeTarget(ctx, raw.slice("read".length).trim());
+			if (first === "inspect") return inspectTarget(ctx, raw.slice("inspect".length).trim());
 			if (first === "log") return tailLog(ctx, raw.slice("log".length).trim());
 			if (first === "cancel") return cancelTarget(ctx, raw.slice("cancel".length).trim());
 			if (first === "send") return sendTarget(ctx, raw.slice("send".length).trim());
@@ -535,12 +631,29 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		},
 	});
 
+	// The dock is installed once per session, not once per refresh: the widget
+	// keeps its position in the stack, which is what "above the powerline bar"
+	// means in practice.
+	pi.on("session_start", (_event, ctx) => {
+		try {
+			const registry = options.registryFor(ctx as ExtensionCommandContext);
+			ctx.ui.setStatus(STATUS_KEY, registry.statusLine());
+			dock.install(
+				(key, content, widgetOptions) => ctx.ui.setWidget(key, content as never, widgetOptions as never),
+				WIDGET_KEY,
+				registry.lines(),
+			);
+		} catch {
+			// a session without a UI has no dock to install
+		}
+	});
+
 	// A footer that outlives the command: nothing else refreshes it while a child
 	// runs, so the widget is cleared on shutdown rather than left stale.
 	pi.on("session_shutdown", (_event, ctx) => {
 		try {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			dock.clear((key, content) => ctx.ui.setWidget(key, content as never), WIDGET_KEY);
 		} catch {
 			// TUI-only
 		}

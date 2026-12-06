@@ -14,7 +14,8 @@
  * extensions/*.ts, not extensions/<name>/worker.ts.
  */
 
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -27,9 +28,14 @@ import {
 	canonicalCallSignature,
 	childBudgetVerdict,
 	DEFAULT_VERIFY_TIMEOUT_MS,
+	emptyActiveClock,
 	emptyBreaker,
 	emptyUsage,
+	exhaustedPatterns,
 	FOREIGN_GOAL_TOOLS,
+	noteActiveEvent,
+	quotaNotice,
+	stallMsFromEnv,
 	MAX_STRUCTURED_RESULT_CHARS,
 	noteIdleTurn,
 	noteToolCall,
@@ -46,8 +52,10 @@ import {
 	type VerificationRecord,
 } from "./contract.ts";
 import { describeSchemaErrors } from "./result-schema.ts";
+import { EXACT_REFUSAL, exactChildFromEnv, exactToolAllowed, isCacheWarmingPayload, lastJsonObject, mismatch, splicePayload } from "./exact.ts";
 import type { ChildResult } from "./run.ts";
-import { runVerification } from "./verify.ts";
+import { runVerification, verificationPassed } from "./verify.ts";
+import { writeJsonAtomic } from "./spawn.ts";
 
 /** One tool-shaped refusal: the child sees why, and the run keeps going. */
 function toolError(text: string): { content: Array<{ type: "text"; text: string }>; details: Record<string, never>; isError: true } {
@@ -96,6 +104,42 @@ function readSpec(): RunSpec | undefined {
  * that survives both; a consumed-line counter makes it an incremental read
  * rather than a re-read.
  */
+/**
+ * Where the child records what it has queued.
+ *
+ * The spec carries the path, and a record written before the field existed gets
+ * the file beside its inbox: the receipt is a fact about this child, and losing
+ * it on an older record would make every message look unread.
+ */
+function ackPathOf(spec: RunSpec): string | undefined {
+	if (spec.inboxAckPath) return spec.inboxAckPath;
+	if (!spec.inboxPath) return undefined;
+	return join(spec.inboxPath, "..", "inbox.ack.json");
+}
+
+/** The highest inbox line a previous process of this child already queued. */
+function readAckSeq(path: string | undefined): number {
+	if (!path) return 0;
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as { seq?: unknown };
+		return typeof parsed.seq === "number" && Number.isFinite(parsed.seq) ? Math.max(0, Math.trunc(parsed.seq)) : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * Record what this child has queued.
+ *
+ * This file is written by the child alone, which is why it is a file of its own
+ * rather than a line in control.jsonl: the supervisor owns that log, and a
+ * second writer would interleave with it.
+ */
+function writeAck(path: string | undefined, seq: number): void {
+	if (!path) return;
+	writeJsonAtomic(path, { version: RECORD_VERSION, seq, at: Date.now() });
+}
+
 function readInbox(path: string | undefined, consumed: { count: number }): string[] {
 	if (!path) return [];
 	let lines: string[];
@@ -182,24 +226,92 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	const breaker: BreakerState = emptyBreaker();
 	let toolCallsThisTurn = 0;
 
+	/** The pinned parent payload, when this child is an exact one. */
+	const exact = exactChildFromEnv();
+	let exactSpliced = false;
+	let exactRefusal: string | undefined;
+	let exactFirstCacheRatio: number | undefined;
+	let exactRepairs = 0;
+
 	/** Steering messages the parent wrote, and how many lines were already read. */
 	const inboxPath = spec.inboxPath;
-	const inboxSeen = { count: 0 };
+	const inboxAckPath = ackPathOf(spec);
+	const inboxSeen = { count: readAckSeq(inboxAckPath) };
 
+	/**
+	 * Active time, not wall clock: a host that suspends for an hour is not an
+	 * hour of work, and a child blocked on one call is not a long build.
+	 */
+	const clock = emptyActiveClock({ stallMs: stallMsFromEnv() });
 	const limits = (): BudgetLimits => ({
 		maxTurns: spec.maxTurns,
 		deadline: spec.deadline,
 		maxCostUsd: spec.maxCostUsd ?? 0,
+		maxActiveMs: Math.max(0, spec.deadline - spec.createdAt),
 	});
-	const observed = () => ({ turns, cost: usage.cost, now: Date.now() });
+	const observed = () => ({ turns, cost: usage.cost, now: Date.now(), activeMs: clock.totalMs });
+	/** Every hook the worker receives is evidence, and tool records open or close a call. */
+	const evidence = (event: unknown) => noteActiveEvent(clock, event as { type?: unknown; toolCallId?: unknown; toolName?: unknown });
+	/** A reply the provider used to decline the work, rather than to answer it. */
+	const quotaPatterns = exhaustedPatterns();
+	let modelProblem: string | undefined;
+
+	/**
+	 * Prove the child runs the model the parent recorded.
+	 *
+	 * A child that quietly selected another model is a different premise: the
+	 * prompt cache, the price and the capability the parent chose are all gone,
+	 * and nothing in the run says so. An extension provider may still be
+	 * registering its catalogue when the first turn starts, so the check polls for
+	 * up to five seconds and refreshes the registry once, offline.
+	 */
+	async function ensureSelectedModel(ctx: {
+		model?: { provider?: string; id?: string };
+		modelRegistry?: { refresh?: () => Promise<unknown> };
+	}): Promise<string | undefined> {
+		if (!spec.model) return undefined;
+		const current = () => (ctx.model ? `${ctx.model.provider ?? "?"}/${ctx.model.id ?? "?"}` : undefined);
+		if (current() === spec.model) return undefined;
+		// Five seconds covers an extension provider still registering its catalogue;
+		// PI_DELEGATE_MODEL_WAIT_MS exists so a test does not spend them.
+		const waitMs = Number(process.env.PI_DELEGATE_MODEL_WAIT_MS ?? 5000);
+		const deadline = Date.now() + (Number.isFinite(waitMs) && waitMs >= 0 ? waitMs : 5000);
+		let refreshed = false;
+		while (Date.now() < deadline) {
+			if (current() === spec.model) return undefined;
+			if (!refreshed && Date.now() > deadline - 2500) {
+				refreshed = true;
+				try {
+					await ctx.modelRegistry?.refresh?.();
+				} catch {
+					// offline: the poll continues, and the verdict still reports the model
+				}
+			}
+			await new Promise((resolveSleep) => setTimeout(resolveSleep, 250));
+		}
+		return current() ?? "no model selected";
+	}
 	const budgetText = (verdict: "limit" | "timeout" | "cost") => budgetSummary(verdict, limits(), observed());
 
 	function writeResult(): void {
 		if (resultWritten) return;
 		resultWritten = true;
+		const exactReport =
+			exact === undefined
+				? undefined
+				: {
+						spliced: exactSpliced,
+						...(exactRefusal
+							? { reason: exactRefusal }
+							: exactSpliced
+								? {}
+								: { reason: "no-payload-hook" }),
+						...(exactFirstCacheRatio !== undefined ? { firstCacheRatio: exactFirstCacheRatio } : {}),
+					};
 		const payload: ChildResult = {
 			version: 1,
 			runId: spec.runId,
+			...(exactReport ? { exact: exactReport } : {}),
 			status: terminal?.status ?? "stopped",
 			summary: (terminal?.summary ?? lastAssistantText).slice(-4000),
 			evidence: terminal?.evidence,
@@ -216,13 +328,11 @@ export default function delegateWorker(pi: ExtensionAPI) {
 			durationMs: Date.now() - startedAt,
 			error: lastError,
 		};
-		const target = spec.resultPath;
-		try {
-			const temporary = `${target}.${process.pid}.tmp`;
-			writeFileSync(temporary, JSON.stringify(payload, null, 2));
-			renameSync(temporary, target);
-		} catch (error) {
-			process.stderr.write(`[delegate worker] cannot write result: ${String(error)}\n`);
+		// writeJsonAtomic retries a transient Windows sharing conflict and removes
+		// its temporary file on failure: the verdict is one record, written once.
+		const written = writeJsonAtomic(spec.resultPath, payload);
+		if (!written.ok) {
+			process.stderr.write(`[delegate worker] cannot write result: ${written.error}\n`);
 		}
 	}
 
@@ -252,6 +362,53 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		} catch {
 			// the recorded terminal state still ends the loop
 		}
+	}
+
+	/**
+	 * The child-side completion gate.
+	 *
+	 * One gate, used by the protocol tool and by the exact-mode completion: two
+	 * copies of "run verify, decide whether the claim survives" would eventually
+	 * disagree about what a pass is.
+	 */
+	async function childGate(
+		signal: AbortSignal | undefined,
+	): Promise<{ ok: true; record?: VerificationRecord } | { ok: false; message: string }> {
+		if (!spec.verify) return { ok: true };
+		// The gate is a command, so it can outlive the budget it is running under:
+		// an aborted or expired run must not spend two more minutes in a check whose
+		// answer can no longer be recorded.
+		if (signal?.aborted) return { ok: false, message: "The delegation was cancelled before its completion gate ran; no verdict was recorded." };
+		const remaining = spec.deadline - Date.now();
+		if (Number.isFinite(remaining) && remaining <= 0) {
+			return { ok: false, message: "The run's deadline has already passed, so its completion gate was not run." };
+		}
+		const configured = Number(process.env.PI_DELEGATE_VERIFY_TIMEOUT_MS ?? DEFAULT_VERIFY_TIMEOUT_MS);
+		const limitMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_VERIFY_TIMEOUT_MS;
+		const timeoutMs = Number.isFinite(remaining) ? Math.max(1000, Math.min(limitMs, remaining)) : limitMs;
+		const record = await runVerification({
+			command: spec.verify.command,
+			cwd: spec.cwd,
+			timeoutMs,
+			signal,
+			// The gate carries its own containment tag, so a test command that
+			// starts a server is fenced like a run is. A gate the fence cannot
+			// clear is not a pass.
+			runId: spec.runId,
+			side: "child",
+		});
+		if (!verificationPassed(record)) {
+			const outcome = record.timedOut
+				? `timed out after ${record.durationMs}ms`
+				: record.leakedPids?.length
+					? `left ${record.leakedPids.length} descendant process(es) running (pids ${record.leakedPids.join(", ")})`
+					: `exited ${record.exitCode === null ? "without a status" : record.exitCode}`;
+			return {
+				ok: false,
+				message: `Completion verification failed: \`${spec.verify.command}\` ${outcome}. Fix the cause and call delegate_complete again.\n${record.output}`,
+			};
+		}
+		return { ok: true, record };
 	}
 
 	let ctxAbort: () => void = () => undefined;
@@ -301,38 +458,11 @@ export default function delegateWorker(pi: ExtensionAPI) {
 					);
 				}
 			}
-			let childVerification: VerificationRecord | undefined;
-			if (spec.verify) {
-				// The gate is a command, so it can outlive the budget it is running
-				// under: an aborted or expired run must not spend two more minutes
-				// in a check whose answer can no longer be recorded.
-				if (signal?.aborted) {
-					return toolError("The delegation was cancelled before its completion gate ran; no verdict was recorded.");
-				}
-				const remaining = spec.deadline - Date.now();
-				if (Number.isFinite(remaining) && remaining <= 0) {
-					return toolError("The run's deadline has already passed, so its completion gate was not run.");
-				}
-				const configured = Number(process.env.PI_DELEGATE_VERIFY_TIMEOUT_MS ?? DEFAULT_VERIFY_TIMEOUT_MS);
-				const limitMs = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_VERIFY_TIMEOUT_MS;
-				const timeoutMs = Number.isFinite(remaining) ? Math.max(1000, Math.min(limitMs, remaining)) : limitMs;
-				childVerification = await runVerification({
-					command: spec.verify.command,
-					cwd: spec.cwd,
-					timeoutMs,
-					signal,
-				});
-				if (terminal) {
-					return toolError("The delegation ended while its completion gate ran; this claim was not recorded.");
-				}
-				if (childVerification.timedOut || childVerification.exitCode !== 0) {
-					const outcome = childVerification.timedOut
-						? `timed out after ${childVerification.durationMs}ms`
-						: `exited ${childVerification.exitCode === null ? "without a status" : childVerification.exitCode}`;
-					return toolError(
-						`Completion verification failed: \`${spec.verify.command}\` ${outcome}. Fix the cause and call delegate_complete again.\n${childVerification.output}`,
-					);
-				}
+			const gate = await childGate(signal);
+			if (gate.ok === false) return toolError(gate.message);
+			const childVerification = gate.record;
+			if (terminal) {
+				return toolError("The delegation ended while its completion gate ran; this claim was not recorded.");
 			}
 			finish("complete", params.summary, { evidence: params.evidence, result: structured, childVerification });
 			// A run with no gate has nothing for the parent to re-run: claiming an
@@ -372,11 +502,151 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	if (exact) registerExactChild();
+
+	/**
+	 * The exact child: splice the parent payload, refuse drift, bound the tools.
+	 *
+	 * A refusal here aborts the turn rather than throwing: Pi's runner catches a
+	 * handler's error and sends the request unchanged, which is a cold request
+	 * with the parent's cache key.
+	 */
+	function registerExactChild(): void {
+		const pinned = exact;
+		if (!pinned) return;
+		const refuse = (reason: string) => {
+			exactRefusal = reason;
+			if (!terminal) finish("error", `exact-mismatch: ${reason}`);
+			stopRun();
+		};
+		pi.on("before_provider_request", (event, ctx) => {
+			evidence(event);
+			const payload = (event as { payload?: unknown }).payload;
+			if (!payload || typeof payload !== "object" || isCacheWarmingPayload(payload)) return undefined;
+			const problem = mismatch(pinned.capture, ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, api: ctx.model.api } : undefined);
+			if (problem) {
+				refuse(problem);
+				return undefined;
+			}
+			const wireModel = typeof (payload as Record<string, unknown>).model === "string" ? String((payload as Record<string, unknown>).model) : undefined;
+			const capturedWire = typeof pinned.capture.payload.model === "string" ? String(pinned.capture.payload.model) : pinned.capture.model;
+			if (capturedWire && wireModel && wireModel !== capturedWire) {
+				refuse(`the request names model ${wireModel}, the capture names ${capturedWire}`);
+				return undefined;
+			}
+			exactSpliced = true;
+			return splicePayload(pinned.capture.payload, payload as Record<string, unknown>, pinned.capture.api);
+		});
+		pi.on("context", (_event, ctx) => {
+			evidence(_event);
+			const problem = mismatch(pinned.capture, ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, api: ctx.model.api } : undefined);
+			if (problem) refuse(problem);
+			return undefined;
+		});
+		pi.on("tool_call", (event) => {
+			const name = (event as { toolName?: string }).toolName ?? "";
+			if (exactToolAllowed(name, pinned.allow)) return undefined;
+			return {
+				block: true,
+				reason: `${EXACT_REFUSAL} ${name} is not in this run's tool list`,
+			};
+		});
+	}
+
+	/**
+	 * The exact completion: the final message is the verdict.
+	 *
+	 * An exact child has no delegate_complete: the parent's tool list is part of
+	 * the payload that makes the cache hit. So a settled turn whose last message
+	 * ends in a JSON object is the completion candidate, and it goes through the
+	 * same gate and schema checks the tool would have run.
+	 */
+	async function exactCompletion(): Promise<void> {
+		const parsed = lastJsonObject(lastAssistantText);
+		if (!parsed) {
+			await exactRepair("Your last message did not end with a JSON completion object.");
+			return;
+		}
+		const needs = typeof parsed.needs === "string" ? parsed.needs.trim() : "";
+		const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+		if (needs) {
+			finish("blocked", summary || needs, { needs });
+			return;
+		}
+		if (!summary) {
+			await exactRepair('The completion object needs a non-empty "summary" string.');
+			return;
+		}
+		const result = parsed.result as JsonValue | undefined;
+		if (spec.resultSchema) {
+			if (result === undefined) {
+				await exactRepair('The completion object must include "result" satisfying the run\'s result schema.');
+				return;
+			}
+			let valid = false;
+			try {
+				valid = Value.Check(spec.resultSchema as never, result);
+			} catch (error) {
+				finish("error", `The run's result schema could not be evaluated: ${String(error).slice(0, 300)}`);
+				stopRun();
+				return;
+			}
+			if (!valid) {
+				await exactRepair(`The "result" does not satisfy the run's result schema. ${describeSchemaErrors(spec.resultSchema, result)}`);
+				return;
+			}
+		}
+		const gate = await childGate(undefined);
+		if (gate.ok === false) {
+			await exactRepair(gate.message);
+			return;
+		}
+		const evidenceText = typeof parsed.evidence === "string" ? parsed.evidence : undefined;
+		finish("complete", summary, { evidence: evidenceText, result, childVerification: gate.record });
+	}
+
+	/** Ask for one corrected completion, bounded: a repair loop is a stuck run. */
+	async function exactRepair(message: string): Promise<void> {
+		if (exactRepairs >= 2) {
+			finish("unverified", `The exact completion was not usable after two repairs: ${message}`);
+			stopRun();
+			return;
+		}
+		exactRepairs += 1;
+		try {
+			pi.sendUserMessage(
+				[
+					"# Completion could not be read",
+					message,
+					"",
+					'End your final message with one JSON object: {"summary": string, "evidence"?: string, "result"?: <the requested structure>}.',
+				].join("\n"),
+				{ deliverAs: "followUp" },
+			);
+		} catch (error) {
+			finish("error", `Could not queue the completion repair: ${String(error)}`);
+			stopRun();
+		}
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
+		evidence({ type: "session_start" });
 		try {
 			sessionFile = ctx.sessionManager.getSessionFile();
 		} catch {
 			sessionFile = undefined;
+		}
+		// The model verdict is settled here and enforced at turn_start, which runs
+		// before the first provider request: a mismatch must not send a cold request
+		// on a model the parent did not choose.
+		modelProblem = await ensureSelectedModel(ctx as never);
+		if (modelProblem !== undefined && !terminal) {
+			finish("error", `model-unavailable: the run requires ${spec.model}, but this child selected ${modelProblem}.`);
+			try {
+				ctx.abort();
+			} catch {
+				// the recorded verdict still ends the run
+			}
 		}
 		// Another goal extension in the same child (pi-goal, for example) registers
 		// its own goal_complete/goal_blocked/goal_wait tools. Exactly one goal
@@ -394,9 +664,14 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// The fence is here, before the request, not at the idle boundary. A single
 	// agent run can contain hundreds of model turns, so a limit checked only at
 	// agent_settled never bounds the loop it exists to bound.
-	pi.on("turn_start", (_event, ctx) => {
+	pi.on("turn_start", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		evidence(event);
 		if (terminal) return;
+		if (modelProblem !== undefined) {
+			stopRun();
+			return;
+		}
 		const verdict = childBudgetVerdict(limits(), observed());
 		if (verdict !== "ok") {
 			finish(budgetStatus(verdict), lastAssistantText || budgetText(verdict as "limit" | "timeout" | "cost"));
@@ -412,6 +687,9 @@ export default function delegateWorker(pi: ExtensionAPI) {
 				stopRun();
 				return;
 			}
+			// Only after the message was queued: a receipt written before the queue
+			// would tell the parent "delivered" about a message this child dropped.
+			writeAck(inboxAckPath, inboxSeen.count);
 		}
 		turns += 1;
 		// Only the per-turn counter resets here. The breaker state survives a turn
@@ -422,13 +700,46 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	});
 
 	pi.on("message_end", (event) => {
-		const message = (event as { message?: { role?: string; usage?: unknown } }).message;
+		evidence(event);
+		const message = (event as {
+			message?: { role?: string; usage?: unknown; content?: unknown; stopReason?: unknown };
+		}).message;
 		if (message?.role !== "assistant") return;
 		addUsage(usage, message.usage as never);
+		if (exact && exactFirstCacheRatio === undefined) {
+			// What the splice bought: the first request's cache reads over its input.
+			// A high ratio means the parent's prefix was reused; zero means it was
+			// rebuilt, which is what a reader needs to know about the numbers.
+			const raw = (message.usage ?? {}) as { input?: unknown; cacheRead?: unknown };
+			const input = typeof raw.input === "number" && Number.isFinite(raw.input) ? raw.input : 0;
+			const cacheRead = typeof raw.cacheRead === "number" && Number.isFinite(raw.cacheRead) ? raw.cacheRead : 0;
+			if (input + cacheRead > 0) exactFirstCacheRatio = cacheRead / (input + cacheRead);
+		}
+		if (terminal || message.stopReason === "aborted") return;
+		// A soft quota arrives as a normal, tool-free assistant turn. Queueing a
+		// continuation on top of it puts a notice about billing into the goal
+		// context, and the run spends its budget collecting the same notice again.
+		const content = message.content;
+		const toolFree =
+			typeof content === "string"
+				? true
+				: Array.isArray(content)
+					? !content.some((block) => {
+							const type = (block as { type?: unknown } | null)?.type;
+							return type === "tool_use" || type === "tool_call" || type === "toolCall";
+						})
+					: true;
+		if (!toolFree) return;
+		const text = typeof content === "string" ? content : assistantTextOf([message]);
+		const notice = quotaNotice(text, quotaPatterns);
+		if (!notice) return;
+		finish("error", `quota-exhausted: the provider declined the work (matched "${notice}") instead of answering.`);
+		stopRun();
 	});
 
-	pi.on("turn_end", (_event, ctx) => {
+	pi.on("turn_end", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		evidence(event);
 		if (terminal) return;
 		const verdict = childBudgetVerdict(limits(), observed());
 		if (verdict !== "ok") {
@@ -440,6 +751,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// A child that keeps failing the same way is stuck, not exploring.
 	pi.on("tool_result", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		evidence(event);
 		const verdict = noteToolResult(breaker, (event as { isError?: boolean }).isError === true);
 		if (verdict.kind !== "stop" || terminal) return;
 		const toolName = (event as { toolName?: string }).toolName;
@@ -451,6 +763,7 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	// command. Block the third identical call and stop the run at the sixth.
 	pi.on("tool_call", (event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		evidence(event);
 		const call = event as { toolName?: string; input?: unknown };
 		const signature = canonicalCallSignature(call.toolName, call.input);
 		toolCalls += 1;
@@ -473,8 +786,9 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		lastError = errorOf(messages);
 	});
 
-	pi.on("agent_settled", (event, ctx) => {
+	pi.on("agent_settled", async (event, ctx) => {
 		ctxAbort = () => ctx.abort();
+		evidence(event);
 		if (terminal) {
 			writeResult();
 			return;
@@ -490,6 +804,11 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		// Two identical answers with no tool call in between are a loop, not
 		// progress. The first idle turn arms the counter, so the second one ends
 		// the run; a changed answer disarms it.
+		if (exact) {
+			// An exact child has no delegate_complete: the settled turn is the claim.
+			await exactCompletion();
+			return;
+		}
 		const idle = noteIdleTurn(breaker, lastAssistantText, toolCallsThisTurn);
 		if (idle.kind === "stop") {
 			finish(idle.status, idle.reason);

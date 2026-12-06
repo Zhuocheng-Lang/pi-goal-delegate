@@ -42,6 +42,7 @@ function stubPi() {
 		},
 		getThinkingLevel: () => "off",
 		getActiveTools: () => ["codemode"],
+		setActiveTools: () => {},
 		sendMessage: () => {},
 	};
 }
@@ -179,7 +180,9 @@ test("guard: a nested child neither adopts nor prunes the parent's records", asy
 	process.env.PI_DELEGATE_SPEC = nestedSpecPath(home, "nested-records");
 	const child = stubPi();
 	delegateExtension(child);
-	await child.seen.hookFns.get("session_start")[0]({ type: "session_start", reason: "startup" }, stubContext());
+	for (const handler of child.seen.hookFns.get("session_start") ?? []) {
+		await handler({ type: "session_start", reason: "startup" }, stubContext());
+	}
 	assert.equal(
 		JSON.parse(readFileSync(verdict.meta, "utf8")).surfaced,
 		undefined,
@@ -193,7 +196,9 @@ test("guard: a nested child neither adopts nor prunes the parent's records", asy
 	delete process.env.PI_DELEGATE_SPEC;
 	const parent = stubPi();
 	delegateExtension(parent);
-	await parent.seen.hookFns.get("session_start")[0]({ type: "session_start", reason: "startup" }, stubContext());
+	for (const handler of parent.seen.hookFns.get("session_start") ?? []) {
+		await handler({ type: "session_start", reason: "startup" }, stubContext());
+	}
 	assert.equal(JSON.parse(readFileSync(verdict.meta, "utf8")).surfaced, true, "the owning session reports it");
 	assert.equal(existsSync(stale.dir), false, "and reclaims the stale record");
 });
@@ -211,8 +216,15 @@ test("guard: a parent registers the four tools, the command, and its hooks", asy
 	]);
 	assert.deepEqual(pi.seen.commands, ["delegate"]);
 	// Two shutdown hooks on purpose: the command clears the footer, the extension
-	// reaps the session's children.
-	assert.deepEqual(pi.seen.handlers.sort(), ["session_shutdown", "session_shutdown", "session_start"]);
+	// reaps the session's children. The provider-request observer is the exact
+	// mode's capture: it records the payload and changes nothing.
+	assert.deepEqual(pi.seen.handlers.sort(), [
+		"before_provider_request",
+		"session_shutdown",
+		"session_shutdown",
+		"session_start",
+		"session_start",
+	]);
 });
 
 test("guard: delegate_start validates its arguments before spawning anything", async (t) => {

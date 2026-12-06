@@ -24,7 +24,8 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +73,14 @@ export interface RunPaths {
 	inbox: string;
 	/** Claim file for workspace adoption: created with O_EXCL, one owner at a time. */
 	lock: string;
+	/**
+	 * The child's receipt for its steering inbox: the highest line it has queued.
+	 *
+	 * The parent appends to inbox.jsonl and cannot know whether the child read a
+	 * line. This file is owned and written by the child alone, so it answers that
+	 * question without giving a second writer to control.jsonl.
+	 */
+	inboxAck: string;
 	/** Read-only fallbacks for records written before state.json existed. */
 	legacyExit: string;
 	legacyPid: string;
@@ -92,6 +101,7 @@ export function runPaths(runId: string): RunPaths {
 		result: join(dir, "result.json"),
 		outcome: join(dir, "outcome.json"),
 		inbox: join(dir, "inbox.jsonl"),
+		inboxAck: join(dir, "inbox.ack.json"),
 		lock: join(dir, "owner.lock"),
 		legacyExit: join(dir, "exit.json"),
 		legacyPid: join(dir, "pid.json"),
@@ -175,6 +185,100 @@ export function checkVersion(value: unknown): boolean {
 	return version === RECORD_VERSION;
 }
 
+/**
+ * A caller-chosen idempotency key.
+ *
+ * It arrives from a codemode script that may be retried, so it is a file name:
+ * bounded, and made of characters that cannot climb out of the record root.
+ */
+export const REQUEST_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,123}$/u;
+
+export function isRequestKey(value: unknown): value is string {
+	return typeof value === "string" && REQUEST_KEY.test(value);
+}
+
+/** Where the claims of caller-chosen request keys live. */
+export function requestsDir(): string {
+	return join(delegateRoot(), "requests");
+}
+
+/** The claim file of one request key: its sha256, so the key is never a path. */
+export function requestRecordPath(key: string): string {
+	const digest = createHash("sha256").update(key, "utf8").digest("hex");
+	return join(requestsDir(), `start_${digest}.json`);
+}
+
+export interface StartRequestRecord {
+	version: 1;
+	/** The caller's key, kept so a reader does not have to reverse the hash. */
+	key: string;
+	/** Hash of the start inputs, so the same key with different inputs is a conflict. */
+	specDigest: string;
+	runId: string;
+	createdAt: number;
+}
+
+/**
+ * The outcome of claiming a request key.
+ *
+ * `claimed` is a new admission, `existing` is the run the key already named,
+ * and `conflict` is the same key asked for different work: that is a caller bug,
+ * and answering it with the first run's outcome would report somebody else's
+ * result as this request's.
+ */
+export type RequestClaim =
+	| { kind: "claimed"; record: StartRequestRecord }
+	| { kind: "existing"; record: StartRequestRecord }
+	| { kind: "conflict"; record: StartRequestRecord | undefined; detail: string };
+
+/**
+ * Claim a caller-chosen request key with O_EXCL, which is the atomic step the
+ * filesystem provides.
+ *
+ * A retried codemode script that reached this point twice must not start two
+ * children. The claim is written during admission, before a worktree or a
+ * supervisor exists, so the losing caller sees a record rather than a run.
+ */
+export function claimStartRequest(key: string, specDigest: string, runId: string, options: { replace?: boolean } = {}): RequestClaim {
+	const path = requestRecordPath(key);
+	const record: StartRequestRecord = { version: 1, key, specDigest, runId, createdAt: Date.now() };
+	mkdirSync(requestsDir(), { recursive: true, mode: 0o700 });
+	if (!options.replace) {
+		let fd: number | undefined;
+		try {
+			fd = openSync(path, "wx", 0o600);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				return { kind: "conflict", record: undefined, detail: `cannot claim ${path}: ${String(error)}` };
+			}
+			const existing = readJson<StartRequestRecord>(path);
+			if (existing.kind !== "ok") {
+				// A record that cannot be read cannot be compared: retrying is the
+				// only safe advice, because starting a second child may be a duplicate.
+				return { kind: "conflict", record: undefined, detail: `the request record ${path} is unreadable (${existing.kind})` };
+			}
+			if (existing.value.specDigest !== specDigest) {
+				return {
+					kind: "conflict",
+					record: existing.value,
+					detail: `request ${key} already names run ${existing.value.runId} with different inputs`,
+				};
+			}
+			return { kind: "existing", record: existing.value };
+		}
+		try {
+			writeSync(fd, JSON.stringify(record));
+		} catch (error) {
+			return { kind: "conflict", record: undefined, detail: `cannot write ${path}: ${String(error)}` };
+		} finally {
+			closeSync(fd);
+		}
+		return { kind: "claimed", record };
+	}
+	writeJsonOrThrow(path, record);
+	return { kind: "claimed", record };
+}
+
 /** Read a record for one run id. An id that is not ours names no path. */
 export function readRunJson<T>(runId: string, name: string): ReadResult<T> {
 	if (!isRunId(runId)) {
@@ -200,20 +304,90 @@ export interface WriteResult {
 }
 
 /**
+ * Windows refuses to replace or delete a file another handle still has open,
+ * and reports that refusal as one of these codes. POSIX allows the replacement,
+ * so the same error never means the same thing there.
+ */
+const WIN_SHARING_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+export function isWinSharingError(error: unknown): boolean {
+	return WIN_SHARING_CODES.has((error as NodeJS.ErrnoException | undefined)?.code ?? "");
+}
+
+/** A blocking wait for the synchronous retry: no timer, so it works inside a sync write. */
+const RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
+export interface RetryWinSharingOptions {
+	/** Test seam: the platform the rule applies to. */
+	platform?: NodeJS.Platform;
+	/** Attempts including the first one. */
+	maxAttempts?: number;
+	/** Wall-clock budget for the whole operation. */
+	timeoutMs?: number;
+	/** First backoff step. */
+	baseDelayMs?: number;
+	/** Largest single backoff step. */
+	maxDelayMs?: number;
+	/** Test seam: the wait itself. */
+	sleepSync?: (ms: number) => void;
+}
+
+/**
+ * Retry a record write across a transient Windows sharing conflict.
+ *
+ * A virus scanner, a search indexer or another reader holding the file open for
+ * a few milliseconds is the whole failure: the write itself is correct, and it
+ * is idempotent because the temporary file is rewritten from scratch. Everywhere
+ * else, and for every other error, the first failure propagates: a retry loop on
+ * POSIX would only delay the report of a real failure.
+ */
+export function retryWinSharingSync<T>(operation: () => T, options: RetryWinSharingOptions = {}): T {
+	const platform = options.platform ?? process.platform;
+	const maxAttempts = Math.max(1, options.maxAttempts ?? 10);
+	const timeoutMs = Math.max(0, options.timeoutMs ?? 2_000);
+	const baseDelayMs = Math.max(1, options.baseDelayMs ?? 10);
+	const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 100);
+	const sleepSync = options.sleepSync ?? ((ms: number) => {
+		if (ms > 0) Atomics.wait(RETRY_WAIT, 0, 0, ms);
+	});
+	const deadline = Date.now() + timeoutMs;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			return operation();
+		} catch (error) {
+			if (platform !== "win32" || !isWinSharingError(error) || attempt + 1 >= maxAttempts) throw error;
+			const left = deadline - Date.now();
+			if (left <= 0) throw error;
+			sleepSync(Math.min(left, Math.min(maxDelayMs, baseDelayMs * (attempt + 1))));
+		}
+	}
+}
+
+/**
  * Write-temp-then-rename: a reader never observes a half-written record.
  *
  * The failure is returned instead of swallowed. A record this process cannot
  * write is a degraded run, and the caller decides what that costs: a spec that
  * cannot be written must fail the start, while a status field that cannot be
  * updated must not fail the settle that produced it.
+ *
+ * The temporary file is removed on failure: left behind, it is a file no reader
+ * looks at and no retention rule counts as a record.
  */
 export function writeJsonAtomic(path: string, value: unknown): WriteResult {
 	const temporary = `${path}.${process.pid}.tmp`;
 	try {
-		writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
-		renameSync(temporary, path);
+		retryWinSharingSync(() => {
+			writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
+			renameSync(temporary, path);
+		});
 		return { ok: true };
 	} catch (error) {
+		try {
+			unlinkSync(temporary);
+		} catch {
+			// never created, or already gone
+		}
 		reportWriteFailure(path, error);
 		return { ok: false, error: String(error) };
 	}
@@ -247,20 +421,62 @@ export function appendJsonLine(path: string, value: unknown): WriteResult {
 }
 
 /**
+ * A Bun-compiled standalone binary does not run its entry from disk.
+ *
+ * Compiling a bundle embeds it and reports a virtual path as process.argv[1]:
+ * a POSIX form under /$bunfs/, and a Windows form under a drive-level ~BUN
+ * directory. Neither names a file that exists, and the Windows form does not
+ * even end in .js: the launcher fell through to "no entry" and started the Pi
+ * CLI where a JavaScript runtime was expected. A virtual entry means the binary
+ * itself is the runtime, so it runs with no entry argument at all.
+ */
+const VIRTUAL_BUNDLE_ENTRY: readonly RegExp[] = [/^\/\$bunfs\//u, /^[a-zA-Z]:[/\\]~BUN[/\\]/u];
+
+export function isVirtualBundleEntry(entry: string): boolean {
+	return VIRTUAL_BUNDLE_ENTRY.some((pattern) => pattern.test(entry));
+}
+
+/**
+ * Whether this Pi process is a standalone Bun binary.
+ *
+ * A compiled Pi has no Node.js beside it: process.execPath is the Pi binary, and
+ * asking it to run supervisor.mjs boots the Pi CLI instead of a JavaScript
+ * runtime. BUN_BE_BUN=1 makes that same binary behave as plain Bun, which is the
+ * only way it can run a .mjs file. An explicit PI_DELEGATE_NODE_COMMAND means a
+ * real Node is available, so the flag is noise there and is not set.
+ */
+export function isStandaloneBunHost(
+	env: NodeJS.ProcessEnv = process.env,
+	versions: { bun?: string; node?: string } = process.versions,
+): boolean {
+	if (env.PI_DELEGATE_NODE_COMMAND?.trim()) return false;
+	const bun = (versions as { bun?: string }).bun;
+	return typeof bun === "string" && bun.length > 0;
+}
+
+/** The JavaScript runtime that runs this package's own .mjs and .ts files. */
+export function nodeCommand(env: NodeJS.ProcessEnv = process.env): string {
+	const override = env.PI_DELEGATE_NODE_COMMAND?.trim();
+	return override ? override : process.execPath;
+}
+
+/**
  * How to start another Pi process.
  *
- * A JavaScript entry point is run by this Node binary. A packaged binary is its
- * own entry: process.argv[1] is absent or not a script. The two overrides exist
- * for a launcher that does not pass its own entry through, and for tests.
+ * A JavaScript entry point is run by this JavaScript runtime. A packaged binary
+ * is its own entry: process.argv[1] is absent, not a script, or a virtual bundle
+ * path. The two overrides exist for a launcher that does not pass its own entry
+ * through, and for tests.
  */
 export function piCommand(): { command: string; prefix: string[] } {
 	const entryOverride = process.env.PI_DELEGATE_PI_ENTRY?.trim();
-	if (entryOverride) return { command: process.execPath, prefix: [entryOverride] };
+	if (entryOverride) return { command: nodeCommand(), prefix: [entryOverride] };
 	const commandOverride = process.env.PI_DELEGATE_PI_COMMAND?.trim();
 	if (commandOverride) return { command: commandOverride, prefix: [] };
 	const entry = process.argv[1];
-	if (entry && /\.(c|m)?js$/u.test(entry)) return { command: process.execPath, prefix: [entry] };
-	return { command: process.execPath, prefix: [] };
+	if (entry && isVirtualBundleEntry(entry)) return { command: nodeCommand(), prefix: [] };
+	if (entry && /\.(c|m)?js$/u.test(entry)) return { command: nodeCommand(), prefix: [entry] };
+	return { command: nodeCommand(), prefix: [] };
 }
 
 export interface ChildArgvRequest {
@@ -310,6 +526,15 @@ export interface SpawnRequest {
 	capBytes?: number;
 	/** The delegating session, named so permission asks can be forwarded to it. */
 	sessionId: string;
+	/**
+	 * Extra environment for the child.
+	 *
+	 * The supervisor inherits this process's environment; the exact mode's pinned
+	 * capture path and tool allowlist reach the child through these, because the
+	 * child command line is the one place they must not appear: an argv is visible
+	 * to every process on the machine.
+	 */
+	env?: Record<string, string>;
 }
 
 /**
@@ -368,17 +593,23 @@ export interface SpawnResult {
  */
 export function spawnSupervisor(request: SpawnRequest): SpawnResult {
 	const capBytes = request.capBytes ?? DEFAULT_LOG_CAP_BYTES;
+	const environment = childEnvironment({
+		[RUN_TAG_ENV]: request.runId,
+		[RUN_DIR_ENV]: request.paths.dir,
+		[SPEC_ENV]: request.paths.spec,
+		...request.env,
+		...childParentMarker(request.sessionId),
+	});
+	// A compiled Pi is the only runtime on the machine, so the supervisor asks
+	// that same binary for plain Bun behaviour. supervisor.mjs removes the flag
+	// again before it starts the child, which must be a real Pi.
+	if (isStandaloneBunHost()) environment.BUN_BE_BUN = "1";
 	const child = spawn(
-		process.execPath,
+		nodeCommand(),
 		[SUPERVISOR_PATH, request.paths.dir, String(capBytes), request.watch ? "1" : "0", request.cwd],
 		{
 			cwd: request.cwd,
-			env: childEnvironment({
-				[RUN_TAG_ENV]: request.runId,
-				[RUN_DIR_ENV]: request.paths.dir,
-				[SPEC_ENV]: request.paths.spec,
-				...childParentMarker(request.sessionId),
-			}),
+			env: environment,
 			detached: true,
 			stdio: request.watch ? ["ignore", "ignore", "ignore", "pipe"] : ["ignore", "ignore", "ignore"],
 			windowsHide: true,

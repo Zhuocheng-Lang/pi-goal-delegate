@@ -29,7 +29,14 @@ import { delegateEnv, napPids, waitFor } from "./support.mjs";
  * budget that only ratchets down is the point: a new parameter has to earn its
  * place against this number.
  */
-const DECLARATION_BUDGET = 8500;
+/**
+ * The budget moved from 8,500 to 9,200 when the surface gained the gates that
+ * keep a shared checkout honest: an idempotency key, a base ref, an index
+ * promise, an expected-change promise, verify-as-JSON, and the opt-out from the
+ * one-writer rule. They are six optional inputs on a bag the model already
+ * knows, and each one replaces a failure that used to be silent.
+ */
+const DECLARATION_BUDGET = 9200;
 
 /** Longer than the registry's 150ms coalescing window. */
 const QUIET_MS = 400;
@@ -37,17 +44,24 @@ const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)
 
 /** The option bag `delegate_start` accepts, in declaration order. */
 const OPTION_KEYS = [
+	"allowSharedWrite",
+	"baseRef",
+	"context",
 	"cwd",
+	"expectChanges",
 	"isolated",
 	"maxCostUsd",
 	"maxDepth",
 	"maxTurns",
 	"model",
+	"preserveIndex",
+	"request",
 	"resultSchema",
 	"resumeFrom",
 	"scope",
 	"timeoutMinutes",
 	"tools",
+	"verifyJson",
 ];
 
 /**
@@ -71,6 +85,7 @@ function stubPi() {
 		},
 		getThinkingLevel: () => "off",
 		getActiveTools: () => ["codemode"],
+		setActiveTools() {},
 		sendMessage(message) {
 			seen.messages.push(message);
 		},
@@ -159,6 +174,7 @@ test("surface: delegate_start has one required argument and a bounded option bag
 	assert.deepEqual(Object.keys(start.parameters.properties).sort(), [
 		"context",
 		"doneWhen",
+		"fork",
 		"goal",
 		"options",
 		"verify",
@@ -387,7 +403,17 @@ test("surface: a fan-out settles every child in the one call that started them",
 	delegateEnv(t, { name: "surface-fanout" });
 	const { tool } = surface(t);
 	const start = tool("delegate_start");
-	const goals = ["alpha", "bravo", "charlie"].map((name) => ({ goal: name }));
+	// Three writers in one checkout are refused, which is the point of the guard:
+	// they would interleave their edits. The fan-out is admitted once each run
+	// takes its own checkout, or once the caller accepts the collision.
+	const shared = await Promise.allSettled(
+		["alpha", "bravo", "charlie"].map((goal) => start.execute("call", { goal }, undefined, undefined, stubContext())),
+	);
+	const refusals = shared.filter((entry) => entry.status === "rejected");
+	assert.equal(refusals.length, 2, "only the first shared-tree writer is admitted");
+	assert.match(String(refusals[0].reason), /Shared tree already being written/);
+
+	const goals = ["alpha", "bravo", "charlie"].map((name) => ({ goal: name, options: { allowSharedWrite: true } }));
 	const startedAt = Date.now();
 	const outcomes = await Promise.all(goals.map((goal) => start.execute("call", goal, undefined, undefined, stubContext())));
 	const results = outcomes.map((outcome) => outcome.structuredContent);
@@ -395,6 +421,26 @@ test("surface: a fan-out settles every child in the one call that started them",
 	assert.equal(new Set(results.map((outcome) => outcome.runId)).size, 3, "three distinct runs");
 	assert.ok(results.every((outcome) => outcome.settledInline === true));
 	assert.ok(Date.now() - startedAt < 60_000, "the children ran concurrently, not one after another");
+});
+
+test("surface: a run state change reaches the shared event bus", async (t) => {
+	delegateEnv(t, { name: "surface-activity", fake: "complete" });
+	const pi = stubPi();
+	const events = [];
+	pi.events = { emit: (channel, data) => events.push({ channel, data }), on: () => () => undefined };
+	delegateExtension(pi);
+	const start = pi.seen.tools.find((tool) => tool.name === "delegate_start");
+	await start.execute("call", { goal: "a run that reports activity", options: { maxTurns: 4 } }, undefined, undefined, stubContext());
+	await pi.seen.hookFns.get("session_shutdown").at(-1)({ type: "session_shutdown", reason: "quit" }, stubContext());
+	const activity = events.filter((entry) => entry.channel === "delegate:activity");
+	assert.ok(activity.length >= 2, "a start and a settle are both published");
+	const snapshot = activity[0].data;
+	assert.equal(snapshot.sessionId, "surface-session");
+	assert.equal(typeof snapshot.busy, "boolean");
+	assert.equal(typeof snapshot.live, "number");
+	assert.equal(typeof snapshot.costUsd, "number");
+	assert.equal(activity.at(-1).data.busy, false, "the shutdown snapshot clears busy");
+	assert.ok(activity.at(-1).data.costUsd > 0, "and carries the session's cumulative spend");
 });
 
 test("surface: the skill names the tools the extension declares", async (t) => {

@@ -69,12 +69,20 @@ function harness(registry, cwd, options = {}) {
 			setStatus: (_key, value) => statuses.push(value),
 			setWidget: (_key, value) => widgets.push(value),
 			select: options.select ?? (async () => undefined),
+			async custom(factory) {
+				const component = await factory({ requestRender() {} }, undefined, undefined, (result) => overlays.push({ done: result }));
+				overlays.push({ component });
+				return undefined;
+			},
 		},
 	};
+	const overlays = [];
 	registerDelegateCommand(/** @type {any} */ (pi), {
 		registryFor: () => registry,
 		defaults: { maxTurns: 150, timeoutMinutes: 60 },
 		...(options.doctor ? { doctor: options.doctor } : {}),
+		...(options.uiAvailable !== undefined ? { uiAvailable: options.uiAvailable } : {}),
+		...(options.watchComponents ? { watchComponents: options.watchComponents } : {}),
 		write: (line) => printed.push(line),
 	});
 	const command = commands.get("delegate");
@@ -89,6 +97,7 @@ function harness(registry, cwd, options = {}) {
 		notes,
 		statuses,
 		widgets,
+		overlays,
 		printed: () => printed.join("\n"),
 		text: () => notes.map((note) => note.text).join("\n"),
 		lastLevel: () => notes.at(-1)?.level,
@@ -295,8 +304,11 @@ test("/delegate cancel refuses an ambiguous or unknown prefix", async (t) => {
 	const cwd = projectDir(t, "cwd");
 	const registry = makeRegistry(t, cwd);
 	const h = harness(registry, cwd);
+	// A second live writer in one checkout is refused, so the second run works
+	// elsewhere: this case is about prefix resolution.
+	const elsewhere = projectDir(t, "cwd-two");
 	const first = h.run("nap goal one");
-	const second = h.run("nap goal two");
+	const second = h.run("nap goal two --cwd " + elsewhere);
 	await waitFor(() => registry.list().length === 2, { label: "both runs to be admitted" });
 
 	// The two starts were not awaited, so their own "delegate started" notes can
@@ -324,8 +336,9 @@ test("/delegate cancel with no argument stops the newest run, all stops every ru
 	const cwd = projectDir(t, "cwd");
 	const registry = makeRegistry(t, cwd);
 	const h = harness(registry, cwd);
+	const elsewhere = projectDir(t, "cwd-two");
 	const first = h.run("nap goal one");
-	const second = h.run("nap goal two");
+	const second = h.run("nap goal two --cwd " + elsewhere);
 	await waitFor(() => registry.list().length === 2, { label: "both runs to be admitted" });
 	const [a, b] = registry.list();
 
@@ -390,10 +403,13 @@ test("/delegate list in a TUI offers the runs and describes the chosen one", asy
 	await h.run("a completed goal");
 	await h.run("list");
 	assert.match(h.text(), new RegExp(registry.list()[0].runId), "the chosen run is described");
-	assert.ok(
-		h.widgets.some((widget) => Array.isArray(widget) && widget.length > 0),
-		"the footer is redrawn from the registry",
-	);
+	// The dock is a component factory installed once, not a string array replaced
+	// per refresh: a replaced widget is a new widget, and a new position.
+	const factories = h.widgets.filter((widget) => typeof widget === "function");
+	assert.ok(factories.length > 0, "the dock is installed");
+	const rows = factories[0]({ requestRender() {} }).render();
+	assert.ok(rows.length > 0, "the dock renders the registry's rows");
+	assert.match(rows.join("\n"), new RegExp(registry.list()[0].runId));
 });
 
 test("/delegate list in a TUI closes without describing anything", async (t) => {
@@ -506,8 +522,11 @@ test("/delegate --background returns in a print session, --wait holds a TUI", as
 	assert.equal(registry.list().length, 1);
 	assert.equal(registry.list()[0].outcome, undefined, "the child is still running");
 
+	// A second writer in the same checkout is refused now, so the second run
+	// gets a directory of its own: this case is about the wait flags.
+	const elsewhere = projectDir(t, "cwd-two");
 	const tui = harness(registry, cwd, { mode: "tui" });
-	const waiting = tui.run("another long goal --wait");
+	const waiting = tui.run("another long goal --wait --cwd " + elsewhere);
 	await waitFor(() => registry.list().length === 2, { label: "the second run to be admitted" });
 	let settled = false;
 	void waiting.then(() => {
@@ -528,4 +547,51 @@ test("/delegate usage documents the mode flags", async (t) => {
 		assert.ok(h.text().includes(option), "usage names " + option);
 	}
 	assert.match(h.text(), /doctor/, "usage points at the self-check");
+});
+
+test("/delegate inspect opens the watch overlay when the TUI provides one", async (t) => {
+	delegateEnv(t, { name: "inspect-tui", fake: "nap" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const { handle } = await startOne(harness(registry, cwd), "a goal to watch --background");
+	// Give the child a log to read.
+	await waitFor(() => existsSync(runPaths(handle.runId).events), { label: "the child log" });
+	const h = harness(registry, cwd, { mode: "tui", uiAvailable: () => true });
+	await h.run("inspect " + handle.runId);
+	const overlay = h.overlays.find((entry) => entry.component);
+	assert.ok(overlay, "the overlay was opened");
+	const rendered = overlay.component.render(90).join("\n");
+	assert.match(rendered, new RegExp(handle.runId));
+	assert.match(rendered, /s steer · x cancel · q close/);
+	// x cancels the run the view is showing.
+	overlay.component.handleInput("x");
+	await waitFor(() => registry.get(handle.runId)?.outcome !== undefined, { label: "the cancel from the view" });
+	assert.equal(registry.get(handle.runId)?.outcome?.status, "aborted");
+});
+
+test("/delegate inspect degrades to text when the TUI cannot draw a component", async (t) => {
+	delegateEnv(t, { name: "inspect-text", fake: "complete" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const { handle } = await startOne(harness(registry, cwd), "a completed goal");
+	const h = harness(registry, cwd, { mode: "tui", uiAvailable: () => false });
+	await h.run("inspect " + handle.runId);
+	assert.equal(h.overlays.length, 0, "no overlay without the surfaces");
+	assert.match(h.text(), /turn_start|→ bash/, "the formatted control log is shown instead: " + h.text());
+});
+
+test("/delegate inspect reports an unknown run instead of opening anything", async (t) => {
+	delegateEnv(t, { name: "inspect-unknown" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd, { mode: "tui", uiAvailable: () => true });
+	await h.run("inspect dl_nosuchrun");
+	assert.equal(h.overlays.length, 0);
+	assert.match(h.text(), /No matching run/);
+});
+
+test("/delegate inspect is offered in the completion list", async (t) => {
+	delegateEnv(t, { name: "inspect-completion" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	assert.deepEqual(h.completions("i").map((item) => item.value), ["inspect"]);
 });

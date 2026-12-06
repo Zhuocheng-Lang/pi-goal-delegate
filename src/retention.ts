@@ -20,11 +20,12 @@
  *   admitted a moment ago and has not written its metadata yet.
  */
 
-import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { identityAlive, type ProcessIdentity } from "./identity.ts";
 import { delegateRoot, isRunId, readJson, value } from "./spawn.ts";
-import { removeWorktree, type WorktreeRef } from "./worktree.ts";
+import { removeSealedWorktree, removeWorktree, type WorktreeIntegration, type WorktreeRef } from "./worktree.ts";
+import { pruneCaptures } from "./exact.ts";
 
 const KEEP_ENV = "PI_DELEGATE_MAX_RUNS";
 const AGE_ENV = "PI_DELEGATE_RETENTION_DAYS";
@@ -79,6 +80,8 @@ export interface PruneOptions {
 	now?: number;
 	/** Runs this process is still following: never removed. */
 	isLive?: (runId: string) => boolean;
+	/** Entries one checkout may be walked for. Defaults to WORKTREE_ENTRY_BUDGET. */
+	worktreeEntryBudget?: number;
 }
 
 export interface PruneResult {
@@ -92,8 +95,14 @@ export interface PruneResult {
 	live: string[];
 	/** Bytes freed by this pass. */
 	bytesFreed: number;
-	/** Bytes held by every record, before this pass. */
+	/** Bytes held by every record and every checkout, before this pass. */
 	bytesScanned: number;
+	/** Branches kept because they hold commits the base does not. */
+	keptBranches?: Array<{ runId: string; branch: string; tip: string }>;
+	/** Request claims removed with the runs they named. */
+	requestsRemoved?: number;
+	/** Provider captures removed by the age rule. */
+	capturesRemoved?: number;
 }
 
 interface Candidate {
@@ -101,6 +110,10 @@ interface Candidate {
 	dir: string;
 	ageMs: number;
 	bytes: number;
+	/** The part of `bytes` held by the run's checkout under <root>/worktrees. */
+	worktreeBytes: number;
+	/** The checkout scan hit its entry budget, so its bytes are a floor. */
+	worktreeTruncated: boolean;
 }
 
 interface MetaShape {
@@ -125,6 +138,55 @@ function isRunRecord(root: string, name: string): { dir: string; mtimeMs: number
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * How many filesystem entries one checkout may be walked for.
+ *
+ * `node_modules` and `target` are exactly the directories a long delegation
+ * creates, and walking all of one would stall `session_start` behind a scan whose
+ * only purpose is a byte cap. A checkout past the budget is counted as "at least
+ * this much", which is what the cap needs to decide anything.
+ */
+export const WORKTREE_ENTRY_BUDGET = 10_000;
+
+export interface ByteScan {
+	bytes: number;
+	entries: number;
+	truncated: boolean;
+}
+
+/** Bounded total size of a directory tree. */
+export function boundedBytes(dir: string, budget: number = WORKTREE_ENTRY_BUDGET): ByteScan {
+	let bytes = 0;
+	let entries = 0;
+	let truncated = false;
+	const walk = (path: string): void => {
+		if (truncated) return;
+		let names: string[];
+		try {
+			names = readdirSync(path);
+		} catch {
+			return;
+		}
+		for (const name of names) {
+			entries += 1;
+			if (entries > budget) {
+				truncated = true;
+				return;
+			}
+			const child = join(path, name);
+			try {
+				const stats = lstatSync(child);
+				if (stats.isFile()) bytes += stats.size;
+				else if (stats.isDirectory()) walk(child);
+			} catch {
+				// a file that vanished mid-scan costs a few bytes of accuracy
+			}
+		}
+	};
+	walk(dir);
+	return { bytes, entries, truncated };
 }
 
 /** Bytes held by every file inside one record. Directories are flat by design. */
@@ -168,19 +230,49 @@ function classify(
 	runId: string,
 	now: number,
 	isLive: ((runId: string) => boolean) | undefined,
+	worktrees: Map<string, ByteScan>,
 ): Candidate | "live" {
 	if (isLive?.(runId)) return "live";
 	const meta = value(readJson<MetaShape>(join(record.dir, "meta.json")));
 	const done = sealed(record.dir);
 	if (!done && (!meta?.identity || identityAlive(meta.identity))) return "live";
 	const startedAt = typeof meta?.startedAt === "number" ? meta.startedAt : record.mtimeMs;
+	const worktree = worktrees.get(runId);
 	return {
 		runId,
 		dir: record.dir,
 		ageMs: Math.max(0, now - startedAt),
-		bytes: recordBytes(record.dir),
+		bytes: recordBytes(record.dir) + (worktree?.bytes ?? 0),
+		worktreeBytes: worktree?.bytes ?? 0,
+		worktreeTruncated: worktree?.truncated ?? false,
 	};
 }
+
+/**
+ * Bytes held by the checkouts under <root>/worktrees, by run id.
+ *
+ * A checkout is a full copy of a repository - `node_modules` included - so it is
+ * usually hundreds of times larger than the record that points at it. Leaving it
+ * out of the byte cap meant the cap described the text files and ignored the
+ * gigabytes.
+ */
+export function worktreeBytes(root: string, budget: number = WORKTREE_ENTRY_BUDGET): Map<string, ByteScan> {
+	const out = new Map<string, ByteScan>();
+	const dir = join(root, "worktrees");
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return out;
+	}
+	for (const name of names) {
+		if (!isRunId(name)) continue;
+		out.set(name, boundedBytes(join(dir, name), budget));
+	}
+	return out;
+}
+
+
 
 /**
  * The age rule, the count cap and the size cap, over candidates ordered oldest
@@ -232,6 +324,12 @@ interface Scan {
 	liveBytes: number;
 	totalBytes: number;
 	removable: Set<string>;
+	/** Bytes of checkouts no candidate owns: counted, never attributed. */
+	orphanWorktreeBytes: number;
+	/** Bytes of every checkout under <root>/worktrees, live runs included. */
+	worktreeTotalBytes: number;
+	/** Checkouts whose walk hit the entry budget. */
+	truncatedWorktrees: string[];
 }
 
 /**
@@ -250,36 +348,65 @@ function scan(options: PruneOptions): Scan {
 		maxBytes: Math.max(0, options.maxBytes ?? read.maxBytes),
 	};
 	const root = options.root ?? delegateRoot();
+	const budget = Math.max(1, options.worktreeEntryBudget ?? WORKTREE_ENTRY_BUDGET);
+	const worktrees = worktreeBytes(root, budget);
 	const candidates: Candidate[] = [];
 	const live: string[] = [];
 	let liveBytes = 0;
+	let orphanWorktreeBytes = 0;
+	let worktreeTotalBytes = 0;
+	const truncatedWorktrees: string[] = [];
+	for (const [runId, scan] of worktrees) {
+		worktreeTotalBytes += scan.bytes;
+		if (scan.truncated) truncatedWorktrees.push(runId);
+	}
 
 	let names: string[];
 	try {
 		names = readdirSync(root);
 	} catch {
-		return { root, policy, candidates, live, liveBytes: 0, totalBytes: 0, removable: new Set() };
+		// Even with no records, checkouts can be on disk: a record removed by hand
+		// leaves its checkout behind, and that is real usage.
+		for (const scan of worktrees.values()) orphanWorktreeBytes += scan.bytes;
+		return {
+			root,
+			policy,
+			candidates,
+			live,
+			liveBytes: 0,
+			totalBytes: orphanWorktreeBytes,
+			removable: new Set(),
+			orphanWorktreeBytes,
+			worktreeTotalBytes,
+			truncatedWorktrees,
+		};
 	}
 
+	const seen = new Set<string>();
 	for (const name of names) {
 		const record = isRunRecord(root, name);
 		if (!record) continue;
-		const classified = classify(record, name, now, options.isLive);
+		seen.add(name);
+		const classified = classify(record, name, now, options.isLive, worktrees);
 		if (classified === "live") {
 			live.push(name);
 			// A live record still occupies disk, so it counts toward the total even
 			// though no rule may remove it.
-			liveBytes += recordBytes(record.dir);
+			liveBytes += recordBytes(record.dir) + (worktrees.get(name)?.bytes ?? 0);
 			continue;
 		}
 		candidates.push(classified);
 	}
+	for (const [runId, scan] of worktrees) {
+		if (!seen.has(runId)) orphanWorktreeBytes += scan.bytes;
+	}
 
 	// Oldest first: the age rule, the count cap and the size cap all want that order.
 	candidates.sort((left, right) => right.ageMs - left.ageMs);
-	const removable = planRemovals(candidates, policy, liveBytes);
-	const totalBytes = liveBytes + candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
-	return { root, policy, candidates, live, liveBytes, totalBytes, removable };
+	const removable = planRemovals(candidates, policy, liveBytes + orphanWorktreeBytes);
+	const totalBytes =
+		liveBytes + orphanWorktreeBytes + candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
+	return { root, policy, candidates, live, liveBytes, totalBytes, removable, orphanWorktreeBytes, worktreeTotalBytes, truncatedWorktrees };
 }
 
 export interface RetentionScan {
@@ -291,8 +418,12 @@ export interface RetentionScan {
 	total: number;
 	/** Run ids that can still produce a verdict, so no rule may remove them. */
 	live: string[];
-	/** Bytes held by every record. */
+	/** Bytes held by every record and every checkout. */
 	bytes: number;
+	/** The part of `bytes` held by checkouts under <root>/worktrees. */
+	worktreeBytes: number;
+	/** Checkouts whose byte walk hit the entry budget, so their size is a floor. */
+	truncatedWorktrees: string[];
 	/** Run ids the next prune would remove. */
 	removable: string[];
 	/** Age of the oldest record, or undefined when there is none. */
@@ -314,6 +445,8 @@ export function scanRetention(options: PruneOptions = {}): RetentionScan {
 		total: plan.candidates.length + plan.live.length,
 		live: plan.live,
 		bytes: plan.totalBytes,
+		worktreeBytes: plan.worktreeTotalBytes,
+		truncatedWorktrees: plan.truncatedWorktrees,
 		removable: plan.candidates.filter((candidate) => plan.removable.has(candidate.runId)).map((candidate) => candidate.runId),
 		// Candidates are ordered oldest first, so the head is the oldest.
 		oldestAgeMs: plan.candidates[0]?.ageMs,
@@ -339,9 +472,14 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 			result.kept += 1;
 			continue;
 		}
-		if (!releaseWorktree(plan.root, candidate.dir)) {
+		const released = releaseWorktree(plan.root, candidate.dir);
+		if (!released.ok) {
 			result.kept += 1;
 			continue;
+		}
+		if (released.keptBranchTip) {
+			const branch = released.branch ?? `delegate/${candidate.runId}`;
+			result.keptBranches = [...(result.keptBranches ?? []), { runId: candidate.runId, branch, tip: released.keptBranchTip }];
 		}
 		try {
 			rmSync(candidate.dir, { recursive: true, force: true });
@@ -351,7 +489,55 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
 			result.kept += 1;
 		}
 	}
+	const requestsRemoved = releaseRequestRecords(plan.root, result.removed, options.now ?? Date.now());
+	if (requestsRemoved > 0) result.requestsRemoved = requestsRemoved;
+	// Provider captures are delivery metadata with the same age rule as a record:
+	// a capture older than the retention window names a conversation nothing keeps.
+	const capturesRemoved = pruneCaptures(plan.policy.maxAgeDays * DAY_MS, options.now ?? Date.now());
+	if (capturesRemoved > 0) result.capturesRemoved = capturesRemoved;
 	return result;
+}
+
+/**
+ * Remove the request claims of runs that no longer exist.
+ *
+ * A claim is the record that says "this key already started that run". Keeping
+ * it after the run is gone answers a retry with a handle to nothing; keeping it
+ * forever costs a file per delegation. The MIN_AGE guard is what keeps a claim
+ * written a millisecond ago, before its spec exists, from being collected.
+ */
+function releaseRequestRecords(root: string, removed: readonly string[], now: number): number {
+	const dir = join(root, "requests");
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return 0;
+	}
+	const gone = new Set(removed);
+	let count = 0;
+	for (const name of names) {
+		if (!name.startsWith("start_") || !name.endsWith(".json")) continue;
+		const path = join(dir, name);
+		const record = value(readJson<{ runId?: unknown; createdAt?: unknown }>(path));
+		const runId = typeof record?.runId === "string" ? record.runId : undefined;
+		const createdAt = typeof record?.createdAt === "number" ? record.createdAt : 0;
+		const stale = !runId || gone.has(runId) || (!existsSync(join(root, runId)) && now - createdAt > MIN_AGE_MS);
+		if (!stale) continue;
+		try {
+			unlinkSync(path);
+			count += 1;
+		} catch {
+			// a claim another prune already removed is not an error
+		}
+	}
+	return count;
+}
+
+interface ReleaseResult {
+	ok: boolean;
+	keptBranchTip?: string;
+	branch?: string;
 }
 
 /**
@@ -360,20 +546,30 @@ export function pruneRunRecords(options: PruneOptions = {}): PruneResult {
  * The record is the only pointer to the checkout, so removing one without the
  * other leaves an orphan directory that `git worktree list` reports forever. A
  * path outside the record root is left alone: it is not ours to delete.
+ *
+ * Two tiers, decided by the record. A sealed run whose patch verified takes the
+ * force tier and may keep its branch; an unsealed record, a failed integration,
+ * or an uncaptured patch keeps the checkout unless it is clean.
  */
-function releaseWorktree(root: string, dir: string): boolean {
+function releaseWorktree(root: string, dir: string): ReleaseResult {
 	const worktree = recordWorktree(dir);
 	const path = worktree?.path;
-	if (!path) return true;
+	if (!path) return { ok: true };
 	const worktreeRoot = resolve(root, "worktrees");
 	const resolved = resolve(path);
-	if (!resolved.startsWith(worktreeRoot + "/") && resolved !== worktreeRoot) return true;
-	if (!existsSync(resolved)) return true;
-	if (worktreeReferencedElsewhere(root, resolved, dir)) return true;
-	if (!worktree.repo || !worktree.branch) return false;
+	if (!resolved.startsWith(worktreeRoot + "/") && resolved !== worktreeRoot) return { ok: true };
+	if (!existsSync(resolved)) return { ok: true };
+	if (worktreeReferencedElsewhere(root, resolved, dir)) return { ok: true };
+	if (!worktree.repo || !worktree.branch) return { ok: false };
+	const outcome = value(readJson<{ integration?: WorktreeIntegration }>(join(dir, "outcome.json")));
+	const integration = outcome?.integration;
+	if (outcome && integration?.captured && !integration.error) {
+		const removal = removeSealedWorktree(worktree, integration);
+		return { ok: removal.removed, keptBranchTip: removal.keptBranchTip, branch: worktree.branch };
+	}
 	// A dirty tree, a missing repository, or a git failure all preserve both the
-	// checkout and its record. The only removal path is git's own clean-tree check.
-	return removeWorktree(worktree);
+	// checkout and its record: nothing recorded the work it holds.
+	return { ok: removeWorktree(worktree) };
 }
 
 /**

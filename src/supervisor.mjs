@@ -25,7 +25,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
@@ -39,13 +39,50 @@ const capBytes = Math.max(0, Number.isFinite(Number(capArgument)) ? Math.trunc(N
 const watch = watchArgument === "1";
 const cwd = cwdArgument || process.cwd();
 
+const WIN_SHARING_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RETRY_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Write and rename, retrying a transient Windows sharing conflict.
+ *
+ * Windows refuses to replace a file another handle has open, and reports it as
+ * EPERM, EACCES or EBUSY; a scanner or an indexer holding state.json for a few
+ * milliseconds is the whole failure. POSIX replaces the file in one step, so the
+ * first error there is a real error and propagates.
+ */
+function retryWinSharingSync(operation, timeoutMs = 2000, maxAttempts = 10) {
+	const deadline = Date.now() + timeoutMs;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			return operation();
+		} catch (error) {
+			const sharing = WIN_SHARING_CODES.has(error?.code ?? "");
+			if (process.platform !== "win32" || !sharing || attempt + 1 >= maxAttempts) throw error;
+			const left = deadline - Date.now();
+			if (left <= 0) throw error;
+			Atomics.wait(RETRY_WAIT, 0, 0, Math.min(left, Math.min(100, 10 * (attempt + 1))));
+		}
+	}
+}
+
 function writeJsonAtomic(name, value) {
 	const path = join(dir, name);
 	const temporary = path + "." + process.pid + ".tmp";
-	// 0600: the run record holds the goal, the context note, and the child's
-	// output. On a shared machine it is the user's own source.
-	writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
-	renameSync(temporary, path);
+	try {
+		retryWinSharingSync(() => {
+			// 0600: the run record holds the goal, the context note, and the child's
+			// output. On a shared machine it is the user's own source.
+			writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
+			renameSync(temporary, path);
+		});
+	} catch (error) {
+		try {
+			unlinkSync(temporary);
+		} catch {
+			// never created, or already gone
+		}
+		throw error;
+	}
 }
 
 /**
@@ -239,11 +276,17 @@ function append(streamName, chunk) {
 	}
 }
 
+// A standalone Bun host starts this supervisor with BUN_BE_BUN=1 so the Pi
+// binary behaves as a plain Bun runtime. The child must be a real Pi, so the
+// flag stops here: inherited, it would turn the child into Bun as well.
+const childEnv = { ...process.env };
+delete childEnv.BUN_BE_BUN;
+
 let child;
 try {
 	child = spawn(argv.command, argv.args, {
 		cwd,
-		env: process.env,
+		env: childEnv,
 		stdio: ["ignore", "pipe", "pipe"],
 		windowsHide: true,
 	});

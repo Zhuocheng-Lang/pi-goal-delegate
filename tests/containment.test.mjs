@@ -42,13 +42,15 @@ test("containment: an empty survivor set is only proof when an observation was p
 });
 
 test("containment: how much of the tree a platform exposes", () => {
-	// Windows has no process table view this code can use, and taskkill does the
-	// killing without reporting what it reached.
-	assert.equal(observabilityFor("win32"), "none");
-	// Everything else has at least signal 0, and Linux adds procfs on top.
-	// Linux is full when procfs reads, macOS is partial, and neither is ever none.
+	// Windows reads one CIM Win32_Process snapshot: identity (pid, creation
+	// time) and the descendant walk are real observations, while environment
+	// blocks of other processes are unreadable, so it is partial and not full.
+	assert.equal(observabilityFor("win32"), "partial");
+	// macOS reads the whole table with ps -E, including environments: identity,
+	// tag scan and descendant walk all work there.
+	assert.equal(observabilityFor("darwin"), "full");
+	// Linux is full when procfs reads, and never claims a view it cannot make.
 	assert.notEqual(observabilityFor("linux"), "none");
-	assert.notEqual(observabilityFor("darwin"), "none");
 	assert.equal(observabilityFor(/** @type {NodeJS.Platform} */ (process.platform)), observability());
 });
 

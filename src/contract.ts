@@ -190,13 +190,170 @@ export interface VerificationRecord {
 	signal: string | null;
 	/** Tail of the combined output, bounded. */
 	output: string;
+	/**
+	 * Tail of stdout alone, bounded more generously than `output`.
+	 *
+	 * `verifyJson` reads the structured result from here. Parsing the combined
+	 * tail would splice a stderr warning into the JSON document and fail a gate
+	 * that passed.
+	 */
+	stdout?: string;
 	durationMs: number;
 	timedOut: boolean;
+	/**
+	 * What the fence proved about the gate's own process tree.
+	 *
+	 * A test command starts servers, and a timeout that killed only the shell
+	 * leaves them holding ports. The gate is fenced like a run is, and a gate
+	 * with surviving descendants is not a failed containment report: it is a
+	 * failed gate, because the check described a machine that was still busy.
+	 */
+	containment?: ContainmentVerdict;
+	/** Descendants the fence could not prove gone. */
+	leakedPids?: number[];
 }
 
 /** A completion the parent could not confirm is not a completion. */
 export function verifiedStatus(status: RunStatus, verified: VerificationVerdict): RunStatus {
 	return status === "complete" && verified === false ? "unverified" : status;
+}
+
+/*
+ * ---------------------------------------------------------------- clocks ---
+ */
+
+/**
+ * The longest single gap that counts as work.
+ *
+ * A host that suspends for two hours produces no events and no CPU progress, and
+ * the first evidence after it wakes would otherwise carry the whole two hours
+ * into the budget. Every gap is clamped to this, which bounds what a suspend can
+ * charge whether or not the platform reports it.
+ */
+export const DEFAULT_MAX_GAP_MS = 60_000;
+
+/** How long a run may produce no evidence before it is reported as stalled. */
+export const DEFAULT_STALL_MS = 10 * 60_000;
+
+/** The stall window, from PI_DELEGATE_STALL_MS. A malformed value keeps the default. */
+export function stallMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+	return positiveFromEnv(env.PI_DELEGATE_STALL_MS, DEFAULT_STALL_MS);
+}
+
+/**
+ * The largest gap one active-time advance may charge, from
+ * PI_DELEGATE_MAX_GAP_MS. A malformed value keeps the default.
+ */
+export function maxGapMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+	return positiveFromEnv(env.PI_DELEGATE_MAX_GAP_MS, DEFAULT_MAX_GAP_MS);
+}
+
+function positiveFromEnv(raw: string | undefined, fallback: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : fallback;
+}
+
+/**
+ * Active time: the clock a delegation's budget is measured on.
+ *
+ * Two facts move it: an event arrived (the child is doing something), or a
+ * process of the child's tree consumed CPU while a tool call was open. Nothing
+ * else does. That is what makes a suspend cost nothing and a silent deadlock
+ * visible instead of indistinguishable from a build.
+ */
+export interface ActiveClock {
+	/** Active milliseconds consumed so far. */
+	totalMs: number;
+	/** Monotonic reference of the last advance (performance.now). */
+	anchor: number;
+	/** Wall-clock millisecond when evidence last arrived (Date.now). */
+	lastEvidenceAt: number;
+	/** The largest gap one advance may charge. */
+	gapLimitMs: number;
+	/** How long silence may last before the run is reported stalled. */
+	stallMs: number;
+	/** Tool calls that started and have not ended, by id. */
+	openTools: Map<string, string>;
+	/** Last CPU time seen per pid, for progress detection. */
+	cpu: Map<number, number>;
+}
+
+function monotonicNow(): number {
+	return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+export interface ActiveClockOptions {
+	gapLimitMs?: number;
+	stallMs?: number;
+	now?: number;
+}
+
+export function emptyActiveClock(options: ActiveClockOptions = {}): ActiveClock {
+	const now = options.now ?? monotonicNow();
+	return {
+		totalMs: 0,
+		anchor: now,
+		lastEvidenceAt: Date.now(),
+		gapLimitMs: Math.max(1000, options.gapLimitMs ?? DEFAULT_MAX_GAP_MS),
+		stallMs: Math.max(0, options.stallMs ?? DEFAULT_STALL_MS),
+		openTools: new Map(),
+		cpu: new Map(),
+	};
+}
+
+/** Charge the time since the last advance, clamped, as active time. */
+export function noteActiveEvidence(clock: ActiveClock, at: number = monotonicNow()): void {
+	const gap = Math.max(0, at - clock.anchor);
+	clock.totalMs += Math.min(gap, clock.gapLimitMs);
+	clock.anchor = Math.max(clock.anchor, at);
+	clock.lastEvidenceAt = Date.now();
+}
+
+/** Fold one child event: it is evidence, and it opens or closes a tool call. */
+export function noteActiveEvent(
+	clock: ActiveClock,
+	event: { type?: unknown; toolCallId?: unknown; toolName?: unknown },
+	at: number = monotonicNow(),
+): void {
+	noteActiveEvidence(clock, at);
+	const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+	if (event.type === "tool_execution_start") clock.openTools.set(id, typeof event.toolName === "string" ? event.toolName : "tool");
+	if (event.type === "tool_execution_end") clock.openTools.delete(id);
+}
+
+/**
+ * Fold one CPU table scan: progress while a tool call is open is evidence.
+ *
+ * CPU time only counts while something is open, because an idle agent process
+ * that polls its own event loop forever is not progress.
+ */
+export function noteActiveCpu(
+	clock: ActiveClock,
+	rows: readonly { pid: number; cpuMs?: number }[],
+	at: number = monotonicNow(),
+): boolean {
+	let progress = false;
+	for (const row of rows) {
+		if (row.cpuMs === undefined) continue;
+		const before = clock.cpu.get(row.pid) ?? 0;
+		if (row.cpuMs > before) progress = true;
+		clock.cpu.set(row.pid, row.cpuMs);
+	}
+	if (progress && clock.openTools.size > 0) noteActiveEvidence(clock, at);
+	return progress;
+}
+
+/** The stall this clock is in, when it has produced no evidence for `stallMs`. */
+export function activeStall(
+	clock: ActiveClock,
+	wallNow: number = Date.now(),
+): { sinceMs: number; toolName?: string } | undefined {
+	if (clock.stallMs <= 0) return undefined;
+	const silent = wallNow - clock.lastEvidenceAt;
+	if (silent < clock.stallMs) return undefined;
+	const toolName = [...clock.openTools.values()].pop();
+	return { sinceMs: silent, ...(toolName ? { toolName } : {}) };
 }
 
 export type RunScope = "session" | "workspace";
@@ -219,6 +376,8 @@ export interface RunSpec {
 	resultPath: string;
 	/** Where the parent appends steering messages. The child reads it at turn_start. */
 	inboxPath: string;
+	/** Where the child writes its receipt: the highest inbox line it has queued. */
+	inboxAckPath?: string;
 	model?: string;
 	modelSource: "explicit" | "inherited" | "default";
 	thinking: string;
@@ -246,9 +405,23 @@ export interface RunSpec {
 	/** The previous run whose session and, when present, worktree this run continues. */
 	resumedFrom?: string;
 	/** The child's workspace, when it was created as a git worktree. */
-	worktree?: { path: string; branch: string; repo: string; base?: string };
+	worktree?: { path: string; branch: string; repo: string; base?: string; baseRef?: string; sourceDirtyPaths?: string[] };
 	/** Cumulative spend cap in USD. 0 disables it. */
 	maxCostUsd: number;
+	/** A shared-tree run must leave the parent's git index as it was found. */
+	preserveIndex?: boolean;
+	/** The run must be shown to have changed the workspace. */
+	expectChanges?: boolean;
+	/** The verify command's stdout is the run's structured result. */
+	verifyJson?: boolean;
+	/** How the child shares the parent's context: fresh (default), fork, or exact. */
+	contextMode?: "fresh" | "fork" | "exact";
+	/**
+	 * An exact child has no protocol tools: the spliced payload carries the
+	 * parent's tool list, which never included them. Its completion is the final
+	 * JSON object it prints, which the prompt asks for instead.
+	 */
+	exact?: boolean;
 	/**
 	 * The exact child command line, recorded at admission.
 	 *
@@ -367,6 +540,12 @@ export interface RunProgress {
 	/** The child reached its idle boundary at least once. */
 	settledOnce: boolean;
 	sessionId?: string;
+	/**
+	 * The run has produced no evidence for a while: no event, no log growth, no
+	 * CPU progress while a tool call is open. This is what a deadlock looks like
+	 * from outside, and it is the difference between a stuck run and a long build.
+	 */
+	stalled?: { sinceMs: number; toolName?: string };
 }
 
 export function emptyProgress(): RunProgress {
@@ -392,23 +571,39 @@ export function emptyProgress(): RunProgress {
  */
 export interface BudgetLimits {
 	maxTurns: number;
-	/** Absolute epoch milliseconds. */
+	/** Absolute epoch milliseconds. Used only when no active-time budget is given. */
 	deadline: number;
 	/** 0 disables the spend gate. */
 	maxCostUsd: number;
+	/**
+	 * Active milliseconds the run may consume before it is out of time.
+	 *
+	 * Wall-clock time is a lie about work: a laptop that sleeps for two hours
+	 * kills a run that worked for six minutes, and a child that deadlocks in a
+	 * single call looks exactly like a child running a long build. Active time is
+	 * what the clock below measures, so this is the budget the deadline becomes.
+	 */
+	maxActiveMs?: number;
 }
 
 export interface BudgetObserved {
 	turns: number;
 	cost: number;
+	/** Wall-clock milliseconds, for a caller with no clock of its own. */
 	now: number;
+	/** Active milliseconds, when the caller measures them. */
+	activeMs?: number;
 }
 
 export type BudgetVerdict = "ok" | "limit" | "timeout" | "cost";
 
 function budgetCore(limits: BudgetLimits, observed: BudgetObserved, turnAllowance: number): BudgetVerdict {
 	if (observed.turns >= limits.maxTurns + turnAllowance) return "limit";
-	if (observed.now >= limits.deadline) return "timeout";
+	const overtime =
+		observed.activeMs !== undefined && limits.maxActiveMs !== undefined
+			? observed.activeMs >= limits.maxActiveMs
+			: observed.now >= limits.deadline;
+	if (overtime) return "timeout";
 	if (limits.maxCostUsd > 0 && observed.cost >= limits.maxCostUsd) return "cost";
 	return "ok";
 }
@@ -555,11 +750,62 @@ export function noteIdleTurn(state: BreakerState, text: string, toolCallsThisTur
 	};
 }
 
+/**
+ * Notices that a provider answered HTTP 200 with a quota message.
+ *
+ * A soft quota is not an assistant turn: it is the provider declining the work
+ * and returning prose about it. Queuing another continuation turn on top of it
+ * pollutes the context with a reply that is not about the goal, and the run keeps
+ * spending budget to collect the same notice again.
+ */
+export const DEFAULT_EXHAUSTED_PATTERNS: readonly string[] = [
+	"insufficient_quota",
+	"quota exceeded",
+	"exceeded your current quota",
+	"reached (?:your|the) (?:daily|monthly|weekly) (?:limit|quota|cap)",
+	"out of credits",
+	"credit balance is too low",
+];
+
+/**
+ * Read the exhausted-reply patterns: PI_DELEGATE_EXHAUSTED_PATTERNS when set,
+ * one regular expression source per comma, otherwise the defaults.
+ *
+ * A pattern that does not compile is skipped rather than fatal: a typo in an
+ * environment variable must not take the delegation down with it.
+ */
+export function exhaustedPatterns(env: NodeJS.ProcessEnv = process.env): RegExp[] {
+	const raw = env.PI_DELEGATE_EXHAUSTED_PATTERNS;
+	const sources = raw?.trim() ? raw.split(",").map((entry) => entry.trim()).filter(Boolean) : DEFAULT_EXHAUSTED_PATTERNS;
+	const patterns: RegExp[] = [];
+	for (const source of sources) {
+		try {
+			patterns.push(new RegExp(source, "iu"));
+		} catch {
+			// an unparsable pattern is not a quota notice
+		}
+	}
+	return patterns;
+}
+
+/** The pattern a tool-free assistant reply matches, when it is a quota notice. */
+export function quotaNotice(text: string, patterns: readonly RegExp[]): string | undefined {
+	if (!text.trim()) return undefined;
+	for (const pattern of patterns) {
+		const match = pattern.exec(text);
+		if (match) return match[0];
+	}
+	return undefined;
+}
+
 /** Minutes a run really has: its own cap, or the parent's deadline if nearer. */
 function budgetMinutes(spec: RunSpec): number {
+	// What the child is told must match what is enforced. The deadline is an
+	// absolute instant and the budget is measured in active time, so the number is
+	// the planned span, not the wall clock remaining.
 	if (!Number.isFinite(spec.deadline)) return spec.timeoutMinutes;
-	const remaining = Math.ceil((spec.deadline - Date.now()) / 60_000);
-	return Math.max(1, Math.min(spec.timeoutMinutes, remaining));
+	const planned = Math.ceil((spec.deadline - spec.createdAt) / 60_000);
+	return Math.max(1, Math.min(spec.timeoutMinutes, planned));
 }
 
 export function buildGoalPrompt(spec: RunSpec): string {
@@ -577,9 +823,19 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		"",
 		"## How this session works",
 		"You are a delegated sub-agent working alone on this goal. The user is not present and cannot answer questions.",
-		"- Keep working until the goal is verifiably done, then call delegate_complete with summary, evidence, and any requested structured result.",
+		...(spec.exact
+			? [
+					// An exact child has no protocol tools: the spliced payload carries
+					// the parent's tool list, which never included them. Its completion is
+					// the final answer, and the parent reads it from there.
+					'- Keep working until the goal is verifiably done, then end your final message with one JSON object: {"summary": string, "evidence"?: string, "result"?: <the requested structure>}.',
+					'- If you cannot proceed, end your final message with {"needs": string, "summary": string} instead: there is no delegate_blocked tool in this session.',
+				]
+			: [
+					"- Keep working until the goal is verifiably done, then call delegate_complete with summary, evidence, and any requested structured result.",
+					"- Call delegate_blocked(reason, needs) when you cannot proceed without a decision, credential, or fact you cannot obtain.",
+				]),
 		"- Evidence means the commands you ran, the files you changed, and the checks that pass. Without evidence the delegation is only a claim.",
-		"- Call delegate_blocked(reason, needs) when you cannot proceed without a decision, credential, or fact you cannot obtain.",
 		"- If an automatic continuation arrives, do not restate progress: continue the work.",
 		"- Keep changes scoped to the goal. Do not start unrelated work.",
 		"- Do not ask questions. Either make a defensible decision and note it, or call delegate_blocked.",
@@ -587,7 +843,7 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		// the parent asked for, not what this child actually has left. Telling a
 		// child it has an hour when it has two minutes spends the budget on a
 		// plan it cannot finish.
-		`- Budget: at most ${spec.maxTurns} model turns and ${budgetMinutes(spec)} minutes.`,
+		`- Budget: at most ${spec.maxTurns} model turns and ${budgetMinutes(spec)} minutes of active work (a suspended host does not spend it).`,
 		...(spec.verify
 			? [
 					`- Completion is gated by: \`${spec.verify.command}\` in this directory. delegate_complete runs it before ending. If it fails, fix the cause and retry; the parent independently re-runs it after your final claim.`,

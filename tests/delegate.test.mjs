@@ -200,7 +200,9 @@ test("cancel: the grace period is the caller's, not a constant", async (t) => {
 	const { registry } = fakeRegistry(t);
 	const runs = [];
 	for (const goal of ["grace zero", "grace long"]) {
-		runs.push(await registry.start({ goal, maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0 }));
+		runs.push(
+			await registry.start({ goal, maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0, allowSharedWrite: true }),
+		);
 	}
 	await waitFor(() => runs.every((handle) => napPids(handle.runId).length > 0), { label: "both grandchildren" });
 	const [quick, slow] = runs;
@@ -232,6 +234,7 @@ test("registry: shutdown reaps session runs and leaves workspace runs alone", as
 		timeoutMinutes: 5,
 		scope: "workspace",
 		inlineSettleMs: 0,
+		allowSharedWrite: true,
 	});
 	await waitFor(() => napPids(sessionRun.runId).length > 0 && napPids(workspaceRun.runId).length > 0, {
 		label: "both children to start",
@@ -350,8 +353,10 @@ test("registry: a settle racing an aborted status wait is still delivered", asyn
 test("registry: two settles coalesce into one message", async (t) => {
 	delegateEnv(t, { name: "coalesce" });
 	const { registry, deliveries } = fakeRegistry(t);
-	const a = await registry.start({ goal: "a", maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0 });
-	const b = await registry.start({ goal: "b", maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0 });
+	// Two writers in one checkout: this case is about coalescing, so it opts into
+	// the shared tree explicitly instead of taking a worktree per run.
+	const a = await registry.start({ goal: "a", maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0, allowSharedWrite: true });
+	const b = await registry.start({ goal: "b", maxTurns: 5, timeoutMinutes: 5, model: "faux/faux-1", inlineSettleMs: 0, allowSharedWrite: true });
 	const snapshot = await registry.awaitRuns({ runIds: [a.runId, b.runId], waitMs: 0 });
 	assert.equal(snapshot.stillRunning.length, 2, "waitMs 0 is a snapshot");
 	await waitFor(() => deliveries.length >= 1, { label: "the coalesced completion message" });
@@ -380,7 +385,7 @@ test("registry: the status line counts runs instead of showing one of them", asy
 	await waitFor(() => napPids(first.runId).length > 0, { label: "the first child" });
 	assert.match(registry.statusLine() ?? "", /^delegate 0\/5 turns/, "one run shows its own progress");
 
-	const second = await registry.start({ goal: "second", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0 });
+	const second = await registry.start({ goal: "second", maxTurns: 5, timeoutMinutes: 5, inlineSettleMs: 0, allowSharedWrite: true });
 	await waitFor(() => napPids(second.runId).length > 0, { label: "the second child" });
 	assert.equal(registry.statusLine(), "delegate: 2 running", "several runs collapse to a count");
 

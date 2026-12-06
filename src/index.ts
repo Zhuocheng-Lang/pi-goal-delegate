@@ -41,10 +41,15 @@
  *                   and changes.patch for a worktree run with changes.
  */
 
-import { resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as piModules from "@earendil-works/pi-coding-agent";
 import { registerDelegateCommand } from "./command.ts";
+import { checkCapabilities, disabledMessage, type CapabilityReport } from "./capabilities.ts";
+import { captureEnabled, registerCapture } from "./exact.ts";
+import { renderForkSession, type ForkEntry, type ForkHeader } from "./fork.ts";
 import {
 	attenuationRefusal,
 	DEFAULT_MAX_COST_USD,
@@ -86,20 +91,34 @@ const STATUS_KEY = "delegate";
  * seven inputs while keeping every capability.
  */
 const OPTION_KEYS = [
+	"allowSharedWrite",
+	"baseRef",
 	"cwd",
+	"expectChanges",
 	"isolated",
 	"maxCostUsd",
 	"maxDepth",
 	"maxTurns",
 	"model",
+	"preserveIndex",
+	"request",
 	"resultSchema",
 	"resumeFrom",
 	"scope",
 	"timeoutMinutes",
 	"tools",
+	"verifyJson",
 ] as const;
 
 interface StartOptionsInput {
+	allowSharedWrite?: boolean;
+	baseRef?: string;
+	context?: string;
+	expectChanges?: boolean;
+	fork?: boolean;
+	preserveIndex?: boolean;
+	request?: string;
+	verifyJson?: boolean;
 	maxTurns?: number;
 	timeoutMinutes?: number;
 	maxCostUsd?: number;
@@ -120,7 +139,49 @@ interface StartParameters {
 	context?: string;
 	wait?: boolean;
 	worktree?: boolean;
+	/** Shorthand for options.context: "fork". */
+	fork?: boolean;
 	options?: StartOptionsInput;
+}
+
+/**
+ * The context mode a start asks for.
+ *
+ * `context` lives inside the option bag because the top-level `context` is the
+ * note the child reads. A top-level `fork: true` is the shorthand, and the two
+ * spellings mean the same thing.
+ */
+export function contextModeOf(options: StartOptionsInput, fork: boolean | undefined): "fresh" | "fork" | "exact" {
+	const requested = options.context?.trim();
+	if (requested !== undefined && requested !== "") {
+		if (requested !== "fresh" && requested !== "fork" && requested !== "exact") {
+			throw new Error('options.context must be "fresh", "fork", or "exact".');
+		}
+		return requested;
+	}
+	if (fork === true || options.fork === true) return "fork";
+	return "fresh";
+}
+
+/**
+ * A writer for the parent's effective context.
+ *
+ * Pi's session format is a header line and one entry per line; the child loads it
+ * with `--session`. The run directory does not exist until admission, so the
+ * writer is handed the directory rather than a path.
+ */
+function forkWriter(ctx: ExtensionContext): (runDir: string) => string | undefined {
+	return (runDir: string) => {
+		try {
+			const header = ctx.sessionManager.getHeader?.() as ForkHeader | undefined;
+			const entries = (ctx.sessionManager.getBranch?.() ?? []) as unknown as ForkEntry[];
+			const path = join(runDir, "fork-session.jsonl");
+			writeFileSync(path, renderForkSession(header, entries, ctx.cwd), { mode: 0o600 });
+			return path;
+		} catch {
+			return undefined;
+		}
+	};
 }
 
 /**
@@ -236,6 +297,35 @@ function activeGoalId(ctx: ExtensionContext): string | undefined {
 	return undefined;
 }
 
+/**
+ * What a status-bar or title extension needs to follow delegations.
+ *
+ * `busy` is the question those extensions ask ("is the agent doing work it did
+ * not ask for"), and `live` is the count. `costUsd` is cumulative for the
+ * session, because a spend display that resets when nothing is running is a
+ * spend display that is wrong most of the time.
+ */
+export function activitySnapshot(registry: RunRegistry): { sessionId: string; busy: boolean; live: number; costUsd: number } {
+	let cost = 0;
+	for (const handle of registry.list()) cost += handle.outcome?.usage.cost ?? handle.progress.usage.cost;
+	return {
+		sessionId: registry.sessionId,
+		busy: registry.runningCount > 0,
+		live: registry.liveIds().length,
+		costUsd: Math.round(cost * 1e6) / 1e6,
+	};
+}
+
+/** Publish one activity snapshot on the shared bus. A host without one is fine. */
+function emitActivity(api: ExtensionAPI, registry: RunRegistry): void {
+	try {
+		const bus = (api as { events?: { emit?: (channel: string, data: unknown) => void } }).events;
+		bus?.emit?.("delegate:activity", activitySnapshot(registry));
+	} catch {
+		// an event bus that cannot carry a status update is not a run failure
+	}
+}
+
 /** A uniform shape for a run that may still be live. */
 function view(handle: RunHandle): RunOutcome {
 	if (handle.outcome) return handle.outcome;
@@ -327,7 +417,66 @@ function namedRuns(registry: RunRegistry, requested: string | string[] | undefin
 	return [];
 }
 
+/**
+ * The Pi surfaces this session provides, cached for the load pass.
+ *
+ * The probe runs before anything is registered: a Pi upgrade that dropped an
+ * execution hook used to register four tools that could not work, and the model
+ * found out by calling one. A missing execution surface now registers nothing
+ * and says exactly what is missing; a missing UI surface costs only the native
+ * watch view.
+ */
+let capabilityReport: CapabilityReport | undefined;
+
+function probeCapabilities(api: ExtensionAPI, ui?: object): CapabilityReport {
+	// SAFETY: the namespace object of the package this extension is built for.
+	// Only named exports are read, and a missing one is the answer being sought.
+	const modules = { "@earendil-works/pi-coding-agent": piModules as unknown as Record<string, unknown> };
+	return checkCapabilities({
+		modules,
+		api,
+		ui,
+		version: typeof (piModules as { VERSION?: unknown }).VERSION === "string" ? String((piModules as { VERSION: string }).VERSION) : undefined,
+	});
+}
+
+/** The cached report, or a fresh probe when this process has not made one. */
+export function capabilities(): CapabilityReport | undefined {
+	return capabilityReport;
+}
+
 export default function delegateExtension(pi: ExtensionAPI) {
+	const report = probeCapabilities(pi);
+	capabilityReport = report;
+	if (!report.execution) {
+		// One exact message, and nothing registered: a tool that cannot work is
+		// worse than no tool, because the model discovers it by calling it.
+		const message = disabledMessage(report) ?? "delegate disabled: this Pi is missing an execution surface.";
+		process.stderr.write(`${message}\n`);
+		if (typeof (pi as { on?: unknown }).on === "function") {
+			try {
+				pi.on("session_start", (_event, ctx) => {
+					try {
+						ctx.ui?.notify?.(message, "error");
+					} catch {
+						// a non-interactive session has no footer to write to
+					}
+				});
+			} catch {
+				// a host that cannot register a handler has already been told on stderr
+			}
+		}
+		return;
+	}
+	// A top-level session records the last payload it sent, which is what an exact
+	// child splices. A child does not: its requests are already somebody's splice.
+	if (!process.env[SPEC_ENV]) {
+		try {
+			registerCapture(pi as never, { enabled: captureEnabled() });
+		} catch {
+			// a host without the hook costs the exact mode, never the tools
+		}
+	}
 	// A child may decompose only when its contract explicitly leaves depth. An
 	// unreadable spec fails closed, and old records retain the original depth 0.
 	const parentSpecPath = process.env[SPEC_ENV];
@@ -365,6 +514,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			} catch {
 				// a stale UI context after a session switch is not an error
 			}
+			emitActivity(pi, registry);
 		},
 	});
 
@@ -379,26 +529,27 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		} catch {
 			// status is a TUI affordance
 		}
+		emitActivity(pi, registry);
 	};
 
 	pi.registerTool({
 		name: "delegate_start",
 		label: "Delegate Goal",
 		description:
-			"Run one goal in a fresh child Pi process and return its verified outcome. Use it for two or more independent workstreams, a long exploration or build loop that would flood this context, or a mechanical job on a cheaper model. Waits inline by default; wait: false returns a handle in about a second.",
+			"Run one goal in a fresh child process and return its verified outcome. Use it for two or more independent workstreams, a long exploration or build loop that would flood this context, or a mechanical job on a cheaper model. Waits inline by default; wait: false returns a handle.",
 		promptSnippet: "Run a goal in a fresh child agent and get the verified outcome back",
 		promptGuidelines: [
 			"Delegate when a task splits into two or more independent workstreams, or when a loop would take more than about fifteen tool calls here.",
-			"Fan out in one codemode script with Promise.all, and raise that script's timeout_ms above the runs: the default wait is the run's own budget.",
-			"Pass verify with the command that proves the goal, worktree: true when parallel children edit tracked files, and model for mechanical work.",
-			"wait: false returns a handle: end the turn for the delegate-completion message, or under /goal call goal_wait with the goal_id the result prints.",
+			"Fan out in one codemode script with Promise.all; raise that script's timeout_ms above the runs.",
+			"Pass verify with the command that proves the goal, worktree: true for parallel edits, and model for mechanical work.",
+			"wait: false returns a handle: end the turn for the delegate-completion message, or under /goal call goal_wait.",
 		],
 		parameters: Type.Object({
 			goal: Type.String({ description: "One objective, stated so it stands without this conversation." }),
 			doneWhen: Type.Optional(Type.String({ description: "A command exits 0, a test passes, a file has specific content." })),
 			verify: Type.Optional(
 				Type.String({
-					description: "Command that gates delegate_complete in the child, then is re-run by the parent. A failed parent run makes the outcome unverified.",
+					description: "Command that gates delegate_complete in the child, then is re-run by the parent; a failed re-run makes the outcome unverified.",
 				}),
 			),
 			context: Type.Optional(
@@ -406,26 +557,34 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			),
 			wait: Type.Optional(
 				Type.Boolean({
-					description: "Hold the call until the child settles and return its outcome (default true, capped by timeoutMinutes). false returns a live handle as soon as it is admitted.",
+					description: "Hold the call until the child settles (default true, capped by timeoutMinutes). false returns a live handle at once.",
 				}),
 			),
 			worktree: Type.Optional(
-				Type.Boolean({ description: "Give the child its own git worktree and branch, so parallel children cannot overwrite each other. Requires git." }),
+				Type.Boolean({ description: "Give the child its own worktree and branch so parallel children cannot collide. Needs git." }),
 			),
+			fork: Type.Optional(Type.Boolean({ description: 'Shorthand for options.context: "fork".' })),
 			options: Type.Optional(
 				Type.Object({
+					request: Type.Optional(Type.String({ description: "Idempotency key for a retried start." })),
+					baseRef: Type.Optional(Type.String({ description: "The commit or ref a worktree starts from. Defaults to HEAD." })),
+					preserveIndex: Type.Optional(Type.Boolean({ description: "Shared tree: a moved index makes it unverified." })),
+					expectChanges: Type.Optional(Type.Boolean({ description: "No change at all makes it unverified." })),
+					verifyJson: Type.Optional(Type.Boolean({ description: "Read verify stdout as the result." })),
+					allowSharedWrite: Type.Optional(Type.Boolean({ description: "Accept a second writer in this checkout." })),
+					context: Type.Optional(Type.String({ description: "Context sharing: fresh, fork, or exact." })),
 					maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_MAX_TURNS, description: "Model turns. Default 150." })),
 					timeoutMinutes: Type.Optional(
-						Type.Number({ minimum: 1, maximum: MAX_TIMEOUT_MINUTES, description: "Wall-clock cap, and the ceiling on the wait. Default 60." }),
+						Type.Number({ minimum: 1, maximum: MAX_TIMEOUT_MINUTES, description: "Active-time cap and the wait ceiling. Default 60." }),
 					),
 					maxCostUsd: Type.Optional(Type.Number({ minimum: 0, description: "Spend cap for this run, in USD. 0 disables it." })),
-					maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_MAX_DEPTH, description: "Delegation-tree depth; 0 disables nested delegation." })),
+					maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_MAX_DEPTH, description: "Delegation depth; 0 disables nesting." })),
 					model: Type.Optional(Type.String({ description: "Child model as provider/id. Defaults to this session's model." })),
-					tools: Type.Optional(Type.String({ description: "Child tool allowlist, e.g. read,grep. Protocol tools and codemode are always kept." })),
+					tools: Type.Optional(Type.String({ description: "Child tool allowlist, e.g. read,grep." })),
 					cwd: Type.Optional(Type.String({ description: "Child working directory. Defaults to the session directory." })),
-					scope: Type.Optional(Type.String({ description: "session (default) dies with Pi; workspace outlives Pi and is re-adopted." })),
+					scope: Type.Optional(Type.String({ description: "session (default) dies with Pi; workspace outlives Pi." })),
 					isolated: Type.Optional(Type.Boolean({ description: "Drop ambient extensions, skills, MCP servers, and context files." })),
-					resumeFrom: Type.Optional(Type.String({ description: "Continue a previous run: a run id or a session file. Fresh budget." })),
+					resumeFrom: Type.Optional(Type.String({ description: "Continue a previous run. Inherits its contract." })),
 					resultSchema: Type.Optional(
 						Type.Record(Type.String(), Type.Any(), { description: "JSON Schema for the structured result delegate_complete must return." }),
 					),
@@ -467,6 +626,13 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			);
 			if (refusal) throw new Error(refusal);
 			const cwd = options.cwd ? resolve(ctx.cwd, options.cwd) : ctx.cwd;
+			const contextMode = contextModeOf(options, params.fork);
+			if (contextMode !== "fresh" && options.resumeFrom) {
+				throw new Error(`context: "${contextMode}" cannot be combined with resumeFrom: a resumed session already carries its own context.`);
+			}
+			if (contextMode === "exact" && options.model) {
+				throw new Error('context: "exact" cannot be combined with an explicit model: the captured payload fixes the model, provider, and api.');
+			}
 			const registry = registryFor(ctx);
 			const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
 			const timeoutMinutes = options.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
@@ -492,6 +658,14 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				scope: options.scope === "workspace" ? "workspace" : "session",
 				isolated: options.isolated,
 				worktree: params.worktree,
+				baseRef: options.baseRef,
+				preserveIndex: options.preserveIndex,
+				expectChanges: options.expectChanges,
+				verifyJson: options.verifyJson,
+				allowSharedWrite: options.allowSharedWrite,
+				request: options.request,
+				contextMode,
+				writeForkSession: contextMode === "exact" || contextMode === "fork" ? forkWriter(ctx) : undefined,
 				resumeFrom: options.resumeFrom,
 				inlineSettleMs,
 				signal,
@@ -553,7 +727,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_status",
 		label: "Delegations",
 		description:
-			"List this session's delegations, or wait for named runs to settle and read their outcomes. Naming run ids claims the settles this call reports, so they are not announced again; a call with no runIds is a read that claims nothing and cancels nothing.",
+			"List this session's delegations, or wait for named runs to settle. Naming run ids claims the settles this call reports, so they are not announced again; no runIds lists and claims nothing.",
 		promptSnippet: "List or wait for delegated runs without cancelling them",
 		promptGuidelines: [
 			'Pass runIds (or "all") with waitMs to collect background runs; omit runIds to list what exists and claim nothing.',
@@ -565,7 +739,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 					description: 'One run id, an array, or "all" for every live run. Omit to list this session.',
 				}),
 			),
-			mode: Type.Optional(Type.String({ description: "all (default) waits for every named run; any returns at the first settle." })),
+			mode: Type.Optional(Type.String({ description: "all (default) waits for every named run; any returns at the first." })),
 			waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_WAIT_MS, description: "0 is a snapshot (default). Above 0, wait up to this many ms." })),
 		}),
 		outputSchema: Type.Object({
@@ -672,7 +846,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_send",
 		label: "Send To Delegation",
 		description:
-			"Hand a running delegated child one message. The child reads it at its next turn start as direction for the existing work, not as a new goal. Delivered through the run directory, so it works across /reload and across processes.",
+			"Hand a running delegated child one message. It reads it at its next turn start as direction for the existing work, not as a new goal. Works across /reload and processes.",
 		promptSnippet: "Send one message to a running delegation",
 		promptGuidelines: [
 			"Use delegate_send to correct course on a running child instead of cancelling and starting again.",
@@ -681,18 +855,43 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			runId: Type.String({ description: "The run to message." }),
 			text: Type.String({ maxLength: 8000, description: "What the child should do differently, in one or two sentences." }),
+			request: Type.Optional(
+				Type.String({
+					description: "Idempotency key: a retry with the same key and text is one message, not two.",
+				}),
+			),
+			ackMs: Type.Optional(
+				Type.Integer({ minimum: 0, maximum: 3000, description: "Wait for the child's receipt. Default 500; 0 returns at once." }),
+			),
 		}),
-		outputSchema: Type.Object({ ok: Type.Boolean(), runId: Type.String(), error: Type.Optional(Type.String()) }),
+		outputSchema: Type.Object({
+			ok: Type.Boolean(),
+			runId: Type.String(),
+			delivery: Type.Optional(Type.String()),
+			seq: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
+			error: Type.Optional(Type.String()),
+		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const registry = registryFor(ctx);
-			const result = registry.send(params.runId, params.text);
-			const text = result.ok
-				? "Sent to " + params.runId + ". The child reads it at its next turn start."
-				: "Could not send to " + params.runId + ": " + (result.error ?? "unknown error") + ".";
+			const result = await registry.send(params.runId, params.text, { request: params.request, ackMs: params.ackMs });
+			const delivery = result.delivery;
+			const text = !result.ok
+				? "Could not send to " + params.runId + ": " + (result.error ?? "unknown error") + "."
+				: delivery === "delivered"
+					? "Delivered to " + params.runId + ": the child has already queued it (inbox line " + result.seq + ")."
+					: delivery === "queued"
+						? "Queued for " + params.runId + " as inbox line " + result.seq + ". The child reads it at its next turn start."
+						: "Not delivered to " + params.runId + ": the run had already ended, so nothing was written.";
 			return {
 				content: [{ type: "text" as const, text }],
-				structuredContent: asJson({ ok: result.ok, runId: params.runId, error: result.error }),
-				details: { ok: result.ok },
+				structuredContent: asJson({
+					ok: result.ok,
+					runId: params.runId,
+					delivery: result.delivery,
+					seq: result.seq ?? null,
+					error: result.error,
+				}),
+				details: { ok: result.ok, delivery },
 				isError: !result.ok,
 			};
 		},
@@ -702,11 +901,11 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_cancel",
 		label: "Cancel Delegations",
 		description:
-			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a containment verdict. 'gone' means the tree was observed absent; where no process table exists the verdict is 'unproven', never a claim.",
+			"Stop running delegations with a graceful signal, a grace period, a process-tree fence, and a containment verdict. 'gone' means the tree was observed absent; without a process table the verdict is 'unproven'.",
 		promptSnippet: "Cancel delegated runs and report what was proven about the tree",
 		promptGuidelines: [
 			"When a delegation is no longer needed or is stuck, cancel it instead of waiting out its budget.",
-			"Report containment as measured: 'unproven' means this platform cannot prove absence, so do not describe the tree as gone.",
+			"Report containment as measured: 'unproven' means absence could not be proven, so never describe that tree as gone.",
 		],
 		parameters: Type.Object({
 			runIds: Type.Union([Type.String(), Type.Array(Type.String())], { description: 'One run id, an array of run ids, or "all" for every live run.' }),
@@ -748,6 +947,14 @@ export default function delegateExtension(pi: ExtensionAPI) {
 
 	registerDelegateCommand(pi, {
 		registryFor,
+		// The native watch view costs the overlay only: a Pi without these
+		// components still has /delegate inspect, as formatted text.
+		uiAvailable: () => capabilityReport?.ui !== false,
+		watchComponents: () => ({
+			AssistantMessageComponent: (piModules as Record<string, unknown>).AssistantMessageComponent as never,
+			ToolExecutionComponent: (piModules as Record<string, unknown>).ToolExecutionComponent as never,
+			getMarkdownTheme: (piModules as Record<string, unknown>).getMarkdownTheme as never,
+		}),
 		defaults: {
 			maxTurns: DEFAULT_MAX_TURNS,
 			timeoutMinutes: DEFAULT_TIMEOUT_MINUTES,
@@ -815,6 +1022,9 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		}
 		discardHandoff(registry.sessionId, ctx.cwd);
 		await registry.cancelSessionRuns();
+		// One last snapshot with nothing live: a status bar that only hears about
+		// starts would show a busy session after the last child settled.
+		emitActivity(pi, registry);
 		forgetRegistry(registry.sessionId);
 	});
 }

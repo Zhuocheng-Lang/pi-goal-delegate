@@ -7,11 +7,11 @@
  * PI_DELEGATE_FAKE so one fixture covers complete, limit, crash, and a child
  * whose grandchild must be contained after cancellation.
  *
- * Modes: complete (default), limit, crash, noop, nap, stubborn.
+ * Modes: complete (default), limit, crash, noop, nap, stubborn, worktree, commit, stage.
  * nap exits on SIGTERM; stubborn ignores it, so only the fence can end it. That
  * difference is what makes the cancellation grace period observable.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 
 const spec = JSON.parse(readFileSync(process.env.PI_DELEGATE_SPEC, "utf8"));
@@ -64,6 +64,22 @@ emit({ type: "env_probe", secret: process.env.DELEGATE_TEST_SECRET ?? null });
 
 if (mode === "worktree") {
   writeFileSync("artifact.txt", "from the child\n");
+}
+
+if (mode === "stage") {
+  // A shared-tree child that stages a file: the parent's index moves, which is
+  // what preserveIndex refuses.
+  writeFileSync("staged.txt", "the child staged this\n");
+  spawnSync("git", ["add", "staged.txt"], { cwd: process.cwd(), encoding: "utf8", windowsHide: true });
+}
+
+if (mode === "commit") {
+  // A child that commits its work: the branch now holds a commit the base does
+  // not, so cleanup must keep the branch and record where it points.
+  writeFileSync("committed.txt", "the child committed this\n");
+  const git = (...args) => spawnSync("git", args, { cwd: process.cwd(), encoding: "utf8", windowsHide: true });
+  git("-c", "user.email=t@example.com", "-c", "user.name=T", "add", "-A");
+  git("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "child commit");
 }
 
 if (mode === "crash") {

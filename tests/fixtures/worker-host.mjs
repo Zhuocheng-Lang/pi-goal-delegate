@@ -47,6 +47,7 @@ const pi = {
 	},
 };
 
+const refreshes = [];
 const ctx = {
 	abort() {
 		aborted.push(Date.now());
@@ -54,6 +55,16 @@ const ctx = {
 	sessionManager: {
 		getSessionFile() {
 			return scenario.sessionFile;
+		},
+	},
+	// The model the child actually selected, and the registry an extension
+	// provider would publish its catalogue through.
+	model: scenario.model,
+	modelRegistry: {
+		async refresh() {
+			refreshes.push(Date.now());
+			if (scenario.modelAfterRefresh) ctx.model = scenario.modelAfterRefresh;
+			return { models: [], errors: [] };
 		},
 	},
 };
@@ -99,6 +110,7 @@ process.stdout.write(
 		continuations: sent.map((entry) => entry.message),
 		deliveries: sent,
 		aborted: aborted.length,
+		refreshes: refreshes.length,
 		transcript,
 	}) + "\n",
 );
