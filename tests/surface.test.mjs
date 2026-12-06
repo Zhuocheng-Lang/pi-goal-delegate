@@ -19,7 +19,7 @@ import { test } from "node:test";
 import { emptyProgress } from "../src/contract.ts";
 import delegateExtension from "../src/index.ts";
 import { currentRegistry, resetRegistries } from "../src/registry.ts";
-import { delegateEnv, napPids, waitFor } from "./support.mjs";
+import { delegateEnv, napPids, reapTagged, waitFor } from "./support.mjs";
 
 /**
  * The declaration budget for all four tools, in characters of description,
@@ -297,6 +297,14 @@ test("surface: an aborted inline wait leaves the child running", async (t) => {
 	assert.equal(started.structuredContent.settledInline, false, "the wait ended, not the run");
 	assert.equal(started.structuredContent.status, "running");
 	const runId = started.structuredContent.runId;
+	// Admission is snapshot-gated now: the workspace is measured before the child
+	// starts, so the grandchild appears a moment after the wait ends. The
+	// assertion is that the run was left alive, not that the process was up
+	// within a fixed 120 ms, and a fixed window on a loaded runner tested the
+	// runner. The reaper turns a later failure into a failure instead of a
+	// six-hundred-second grandchild holding the test file open.
+	reapTagged(t, runId);
+	await waitFor(() => napPids(runId).length === 1, { label: "the grandchild to start after the wait ended" });
 	assert.equal(napPids(runId).length, 1, "the grandchild survived the aborted wait");
 
 	const stopped = await cancel.execute("call", { runIds: runId, graceMs: 0 }, undefined, undefined, stubContext());
