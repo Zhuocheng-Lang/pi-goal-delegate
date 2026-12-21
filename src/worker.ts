@@ -20,6 +20,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	activeBudgetMs,
 	addUsage,
 	budgetStatus,
 	budgetSummary,
@@ -243,11 +244,12 @@ export default function delegateWorker(pi: ExtensionAPI) {
 	 * hour of work, and a child blocked on one call is not a long build.
 	 */
 	const clock = emptyActiveClock({ stallMs: stallMsFromEnv() });
+	const plannedActiveMs = activeBudgetMs(spec.deadline, spec.createdAt);
 	const limits = (): BudgetLimits => ({
-		maxTurns: spec.maxTurns,
+		maxTurns: spec.maxTurns ?? 0,
 		deadline: spec.deadline,
 		maxCostUsd: spec.maxCostUsd ?? 0,
-		maxActiveMs: Math.max(0, spec.deadline - spec.createdAt),
+		...(plannedActiveMs !== undefined ? { maxActiveMs: plannedActiveMs } : {}),
 	});
 	const observed = () => ({ turns, cost: usage.cost, now: Date.now(), activeMs: clock.totalMs });
 	/** Every hook the worker receives is evidence, and tool records open or close a call. */
@@ -384,8 +386,8 @@ export default function delegateWorker(pi: ExtensionAPI) {
 		// that suspended for two hours left a healthy run whose remaining time was
 		// negative, and its completion was refused for a deadline that had already
 		// been paid for. `maxActiveMs` is the same number of minutes of work.
-		const planned = Number.isFinite(spec.deadline) ? Math.max(0, spec.deadline - spec.createdAt) : Number.POSITIVE_INFINITY;
-		const remaining = Number.isFinite(planned) ? planned - clock.totalMs : Number.POSITIVE_INFINITY;
+		const planned = activeBudgetMs(spec.deadline, spec.createdAt);
+		const remaining = planned === undefined ? Number.POSITIVE_INFINITY : planned - clock.totalMs;
 		if (remaining <= 0) {
 			return { ok: false, message: "The run's active budget is spent, so its completion gate was not run." };
 		}

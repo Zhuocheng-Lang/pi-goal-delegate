@@ -79,7 +79,7 @@ function harness(registry, cwd, options = {}) {
 	const overlays = [];
 	registerDelegateCommand(/** @type {any} */ (pi), {
 		registryFor: () => registry,
-		defaults: { maxTurns: 150, timeoutMinutes: 60 },
+		defaults: options.defaults ?? { maxTurns: 150, timeoutMinutes: 60 },
 		...(options.doctor ? { doctor: options.doctor } : {}),
 		...(options.uiAvailable !== undefined ? { uiAvailable: options.uiAvailable } : {}),
 		...(options.watchComponents ? { watchComponents: options.watchComponents } : {}),
@@ -597,4 +597,24 @@ test("/delegate inspect is offered in the completion list", async (t) => {
 	const cwd = projectDir(t, "cwd");
 	const h = harness(makeRegistry(t, cwd), cwd);
 	assert.deepEqual(h.completions("i").map((item) => item.value), ["inspect"]);
+});
+
+
+test("/delegate accepts --thinking and defaults budgets to unlimited", async (t) => {
+	delegateEnv(t, { name: "thinking" });
+	const cwd = projectDir(t, "cwd");
+	const registry = makeRegistry(t, cwd);
+	const h = harness(registry, cwd, { defaults: { maxTurns: 0, timeoutMinutes: 0 } });
+	const { spec } = await startOne(h, "think hard --thinking high");
+	assert.equal(spec.thinking, "high");
+	const at = spec.child.args.indexOf("--thinking");
+	assert.ok(at >= 0);
+	assert.equal(spec.child.args[at + 1], "high");
+	assert.equal(spec.maxTurns, 0);
+	assert.equal(spec.timeoutMinutes, 0);
+	assert.equal(spec.deadline, 0);
+
+	await h.run("bad thinking --thinking extreme");
+	assert.match(h.text(), /thinking must be one of/);
+	assert.equal(h.lastLevel(), "error");
 });

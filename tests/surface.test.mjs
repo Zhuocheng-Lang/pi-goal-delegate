@@ -19,6 +19,7 @@ import { test } from "node:test";
 import { emptyProgress } from "../src/contract.ts";
 import delegateExtension from "../src/index.ts";
 import { currentRegistry, resetRegistries } from "../src/registry.ts";
+import { runPaths } from "../src/spawn.ts";
 import { delegateEnv, napPids, reapTagged, waitFor } from "./support.mjs";
 
 /**
@@ -59,6 +60,7 @@ const OPTION_KEYS = [
 	"resultSchema",
 	"resumeFrom",
 	"scope",
+	"thinking",
 	"timeoutMinutes",
 	"tools",
 	"verifyJson",
@@ -229,12 +231,14 @@ test("surface: a known option written at the top level is lifted into options", 
 		maxTurns: 7,
 		timeoutMinutes: 5,
 		model: "faux/faux-1",
+		thinking: "low",
 		worktree: false,
 		options: { maxDepth: 1 },
 	});
 	assert.deepEqual(prepared.options, {
 		maxDepth: 1,
 		maxTurns: 7,
+		thinking: "low",
 		timeoutMinutes: 5,
 		model: "faux/faux-1",
 	});
@@ -462,4 +466,52 @@ test("surface: the skill names the tools the extension declares", async (t) => {
 	assert.equal(skill.includes("delegate_await"), false, "nor the await tool that folded into status");
 	assert.equal(skill.includes("inlineSettleMs"), false, "nor the second wait knob");
 	assert.match(skill, /wait: false/, "the skill documents the background mode");
+});
+
+
+test("surface: thinking reaches the child and the budget is unlimited by default", async (t) => {
+	delegateEnv(t, { name: "surface-thinking" });
+	const { tool } = surface(t);
+	const started = await tool("delegate_start").execute(
+		"call",
+		{ goal: "think harder", options: { thinking: "high" } },
+		undefined,
+		undefined,
+		stubContext(),
+	);
+	assert.equal(started.structuredContent.status, "complete");
+	const spec = JSON.parse(readFileSync(runPaths(started.structuredContent.runId).spec, "utf8"));
+	assert.equal(spec.thinking, "high");
+	assert.equal(started.structuredContent.thinking, "high", "the outcome reports the level that ran");
+	const at = spec.child.args.indexOf("--thinking");
+	assert.ok(at >= 0, "the child receives --thinking");
+	assert.equal(spec.child.args[at + 1], "high");
+	assert.equal(spec.maxTurns, 0, "turns are unlimited by default");
+	assert.equal(spec.timeoutMinutes, 0, "active time is unlimited by default");
+	assert.equal(spec.deadline, 0, "an unlimited run carries no deadline");
+});
+
+test("surface: an invalid thinking level is refused before anything starts", async (t) => {
+	delegateEnv(t, { name: "surface-thinking-invalid" });
+	const { tool } = surface(t);
+	await assert.rejects(
+		() => tool("delegate_start").execute("call", { goal: "bad thinking", options: { thinking: "extreme" } }, undefined, undefined, stubContext()),
+		/thinking must be one of/,
+	);
+});
+
+test("surface: exact context refuses an explicit thinking level", async (t) => {
+	delegateEnv(t, { name: "surface-thinking-exact" });
+	const { tool } = surface(t);
+	await assert.rejects(
+		() =>
+			tool("delegate_start").execute(
+				"call",
+				{ goal: "exact thinking", options: { context: "exact", thinking: "high" } },
+				undefined,
+				undefined,
+				stubContext(),
+			),
+		/explicit thinking level/,
+	);
 });

@@ -429,6 +429,9 @@ test("gates: the parent's budget is a runaway net, never tighter than the child'
 	assert.equal(parentBudgetVerdict(limits, { turns: 0, cost: 1.5, now: Date.now() }), "cost");
 	assert.equal(childBudgetVerdict(limits, { turns: 0, cost: 1.5, now: Date.now() }), "cost");
 	assert.equal(childBudgetVerdict(limits, { turns: 0, cost: 0, now: limits.deadline }), "timeout");
+	const unlimited = { maxTurns: 0, deadline: 0, maxCostUsd: 0 };
+	assert.equal(childBudgetVerdict(unlimited, { turns: 1_000, cost: 0, now: Date.now(), activeMs: 1e12 }), "ok");
+	assert.equal(parentBudgetVerdict(unlimited, { turns: 1_000, cost: 0, now: Date.now(), activeMs: 1e12 }), "ok");
 });
 
 test("gates: the breakers are one state machine with one set of thresholds", () => {

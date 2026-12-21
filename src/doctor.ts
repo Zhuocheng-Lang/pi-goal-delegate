@@ -20,7 +20,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatDuration, isTerminal, MAX_MAX_LIVE, MAX_TIMEOUT_MINUTES, SPEC_ENV } from "./contract.ts";
+import { formatDuration, isTerminal, MAX_MAX_LIVE, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, SPEC_ENV } from "./contract.ts";
 import { observability, supportsFence } from "./identity.ts";
 import { maxCostUsd, maxLive, type RunRegistry } from "./registry.ts";
 import { scanRetention } from "./retention.ts";
@@ -273,7 +273,7 @@ function checkLimits(): DoctorCheck {
 			"max live " + maxLive() + " of " + MAX_MAX_LIVE + " · " +
 			(spend > 0 ? "$" + spend + " per run" : "spend cap off") +
 			" · verify timeout " + (Number.isFinite(verifyTimeout) ? Math.round(verifyTimeout / 1000) + "s" : "default") +
-			" · run cap " + MAX_TIMEOUT_MINUTES + " minutes",
+			" · budget unlimited by default (caps up to " + MAX_MAX_TURNS + " turns / " + MAX_TIMEOUT_MINUTES + " minutes)",
 	};
 }
 

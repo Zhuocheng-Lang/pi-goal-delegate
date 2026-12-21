@@ -17,11 +17,32 @@ export const PROTOCOL_TOOLS = ["delegate_complete", "delegate_blocked"] as const
  * Budget limits, shared by the tool schema, the `/delegate` command, and the
  * docs. One definition, because a command that accepts 900 turns while the tool
  * rejects 501 is two different products.
+ *
+ * Zero means no limit for every budget: turns, active minutes, and spend. A
+ * caller gets an unbounded run by default and opts into a cap explicitly.
  */
-export const DEFAULT_MAX_TURNS = 150;
+export const DEFAULT_MAX_TURNS = 0;
 export const MAX_MAX_TURNS = 500;
-export const DEFAULT_TIMEOUT_MINUTES = 60;
+export const DEFAULT_TIMEOUT_MINUTES = 0;
 export const MAX_TIMEOUT_MINUTES = 240;
+
+/** Thinking levels Pi accepts, from least to most reasoning effort. */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+/** Validate a caller-chosen thinking level, or undefined when none was given. */
+export function normalizeThinkingLevel(value: string | undefined): string | undefined {
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!isThinkingLevel(trimmed)) {
+		throw new Error(`thinking must be one of ${THINKING_LEVELS.join(", ")}.`);
+	}
+	return trimmed;
+}
 
 /**
  * The ceiling on a tool-call wait: the ceiling on a delegation itself.
@@ -418,10 +439,11 @@ export interface RunSpec {
 	goal: string;
 	doneWhen?: string;
 	context?: string;
-	/** Maximum model turns. A turn is one assistant response plus its tool calls. */
+	/** Maximum model turns. 0 is unlimited. A turn is one assistant response plus its tool calls. */
 	maxTurns: number;
+	/** Active-time budget in minutes. 0 is unlimited. */
 	timeoutMinutes: number;
-	/** Absolute epoch milliseconds; the child enforces it on its own too. */
+	/** Absolute epoch milliseconds; 0 means no deadline. The child enforces it on its own too. */
 	deadline: number;
 	/** Where the child writes its verdict. */
 	resultPath: string;
@@ -566,6 +588,18 @@ export function formatDuration(ms: number): string {
 	return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
 }
 
+/** Turns observed against a cap, or just the count when the run is uncapped. */
+export function formatTurns(turns: number, maxTurns: number): string {
+	return maxTurns > 0 ? `${turns}/${maxTurns} turns` : `${turns} turns`;
+}
+
+/** One budget sentence for a tool reply or command acknowledgement. */
+export function formatBudget(maxTurns: number, timeoutMinutes: number): string {
+	const turns = maxTurns > 0 ? `${maxTurns} turns` : "unlimited turns";
+	const time = timeoutMinutes > 0 ? `${timeoutMinutes} minutes` : "unlimited active time";
+	return `${turns}, ${time}`;
+}
+
 /** One line of goal text: collapsed whitespace, bounded length. */
 export function shortGoal(goal: string, limit = 60): string {
 	const oneLine = goal.replace(/\s+/gu, " ").trim();
@@ -621,8 +655,9 @@ export function emptyProgress(): RunProgress {
  * same limits, because it only observes turn starts through a log.
  */
 export interface BudgetLimits {
+	/** 0 is unlimited. */
 	maxTurns: number;
-	/** Absolute epoch milliseconds. Used only when no active-time budget is given. */
+	/** Absolute epoch milliseconds. Non-positive means no wall-clock deadline. */
 	deadline: number;
 	/** 0 disables the spend gate. */
 	maxCostUsd: number;
@@ -633,6 +668,7 @@ export interface BudgetLimits {
 	 * kills a run that worked for six minutes, and a child that deadlocks in a
 	 * single call looks exactly like a child running a long build. Active time is
 	 * what the clock below measures, so this is the budget the deadline becomes.
+	 * Undefined disables the active-time limit; 0 is a budget already spent.
 	 */
 	maxActiveMs?: number;
 }
@@ -649,11 +685,11 @@ export interface BudgetObserved {
 export type BudgetVerdict = "ok" | "limit" | "timeout" | "cost";
 
 function budgetCore(limits: BudgetLimits, observed: BudgetObserved, turnAllowance: number): BudgetVerdict {
-	if (observed.turns >= limits.maxTurns + turnAllowance) return "limit";
+	if (limits.maxTurns > 0 && observed.turns >= limits.maxTurns + turnAllowance) return "limit";
 	const overtime =
-		observed.activeMs !== undefined && limits.maxActiveMs !== undefined
-			? observed.activeMs >= limits.maxActiveMs
-			: observed.now >= limits.deadline;
+		limits.maxActiveMs !== undefined
+			? (observed.activeMs ?? 0) >= limits.maxActiveMs
+			: limits.deadline > 0 && observed.now >= limits.deadline;
 	if (overtime) return "timeout";
 	if (limits.maxCostUsd > 0 && observed.cost >= limits.maxCostUsd) return "cost";
 	return "ok";
@@ -675,7 +711,11 @@ export function budgetStatus(verdict: BudgetVerdict): RunStatus {
 }
 
 export function budgetSummary(verdict: BudgetVerdict, limits: BudgetLimits, observed: BudgetObserved): string {
-	if (verdict === "timeout") return `Time limit reached before the goal was complete (${limits.maxTurns} turns allowed).`;
+	if (verdict === "timeout") {
+		return limits.maxTurns > 0
+			? `Time limit reached before the goal was complete (${limits.maxTurns} turns allowed).`
+			: "Time limit reached before the goal was complete.";
+	}
 	if (verdict === "cost") return `Spend cap reached: ${formatCost(observed.cost)} of ${formatCost(limits.maxCostUsd)}.`;
 	if (verdict === "limit") return `Turn limit reached before the goal was complete (${observed.turns} turns observed, ${limits.maxTurns} allowed).`;
 	return "Budget is not exhausted.";
@@ -864,14 +904,37 @@ export function quotaNotice(text: string, patterns: readonly RegExp[], limit = Q
 	return undefined;
 }
 
+/** Active milliseconds a spec's deadline allows, or undefined when it has none. */
+export function activeBudgetMs(deadline: number | undefined, createdAt: number): number | undefined {
+	if (typeof deadline !== "number" || !Number.isFinite(deadline) || deadline <= 0) return undefined;
+	return Math.max(0, deadline - createdAt);
+}
+
 /** Minutes a run really has: its own cap, or the parent's deadline if nearer. */
-function budgetMinutes(spec: RunSpec): number {
+function budgetMinutes(spec: RunSpec): number | undefined {
 	// What the child is told must match what is enforced. The deadline is an
 	// absolute instant and the budget is measured in active time, so the number is
 	// the planned span, not the wall clock remaining.
-	if (!Number.isFinite(spec.deadline)) return spec.timeoutMinutes;
-	const planned = Math.ceil((spec.deadline - spec.createdAt) / 60_000);
-	return Math.max(1, Math.min(spec.timeoutMinutes, planned));
+	const planned = activeBudgetMs(spec.deadline, spec.createdAt);
+	if (planned !== undefined) {
+		const minutes = Math.ceil(planned / 60_000);
+		return spec.timeoutMinutes > 0 ? Math.max(1, Math.min(spec.timeoutMinutes, minutes)) : Math.max(1, minutes);
+	}
+	return spec.timeoutMinutes > 0 ? spec.timeoutMinutes : undefined;
+}
+
+function budgetPromptLine(spec: RunSpec): string {
+	const minutes = budgetMinutes(spec);
+	if (spec.maxTurns > 0 && minutes !== undefined) {
+		return `- Budget: at most ${spec.maxTurns} model turns and ${minutes} minutes of active work (a suspended host does not spend it).`;
+	}
+	if (spec.maxTurns > 0) {
+		return `- Budget: at most ${spec.maxTurns} model turns and no active-time limit (a suspended host does not spend it).`;
+	}
+	if (minutes !== undefined) {
+		return `- Budget: unlimited model turns and ${minutes} minutes of active work (a suspended host does not spend it).`;
+	}
+	return "- Budget: unlimited model turns and active time; only the no-progress breakers and cancellation end the run.";
 }
 
 export function buildGoalPrompt(spec: RunSpec): string {
@@ -909,7 +972,7 @@ export function buildGoalPrompt(spec: RunSpec): string {
 		// the parent asked for, not what this child actually has left. Telling a
 		// child it has an hour when it has two minutes spends the budget on a
 		// plan it cannot finish.
-		`- Budget: at most ${spec.maxTurns} model turns and ${budgetMinutes(spec)} minutes of active work (a suspended host does not spend it).`,
+		budgetPromptLine(spec),
 		...(spec.verify
 			? [
 					`- Completion is gated by: \`${spec.verify.command}\` in this directory. delegate_complete runs it before ending. If it fails, fix the cause and retry; the parent independently re-runs it after your final claim.`,
@@ -945,9 +1008,10 @@ export function buildSteeringMessage(steering: readonly string[]): string {
 
 export function buildContinuation(spec: RunSpec, turn: number, steering: readonly string[] = []): string {
 	const doneWhen = spec.doneWhen?.trim() || "the stated completion criteria are met";
+	const progress = spec.maxTurns > 0 ? `Turn ${turn} of at most ${spec.maxTurns}.` : `Turn ${turn}.`;
 	return [
 		...(steering.length > 0 ? [buildSteeringMessage(steering), ""] : []),
-		`Continue working toward the goal. Turn ${turn} of at most ${spec.maxTurns}.`,
+		`Continue working toward the goal. ${progress}`,
 		"",
 		"# Goal",
 		spec.goal,

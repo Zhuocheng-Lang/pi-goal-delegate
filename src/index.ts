@@ -56,11 +56,14 @@ import {
 	DEFAULT_MAX_DEPTH,
 	DEFAULT_MAX_TURNS,
 	DEFAULT_TIMEOUT_MINUTES,
+	formatBudget,
+	formatTurns,
 	isFailure,
 	MAX_MAX_DEPTH,
 	MAX_MAX_TURNS,
 	MAX_TIMEOUT_MINUTES,
 	MAX_WAIT_MS,
+	normalizeThinkingLevel,
 	SPEC_ENV,
 	type RunSpec,
 } from "./contract.ts";
@@ -105,6 +108,7 @@ const OPTION_KEYS = [
 	"resultSchema",
 	"resumeFrom",
 	"scope",
+	"thinking",
 	"timeoutMinutes",
 	"tools",
 	"verifyJson",
@@ -124,6 +128,7 @@ interface StartOptionsInput {
 	maxCostUsd?: number;
 	maxDepth?: number;
 	model?: string;
+	thinking?: string;
 	tools?: string;
 	cwd?: string;
 	scope?: string;
@@ -342,6 +347,7 @@ function view(handle: RunHandle): RunOutcome {
 		summary: handle.progress.lastText,
 		model: handle.model,
 		modelSource: handle.model ? "explicit" : "default",
+		thinking: handle.thinking,
 		usage: handle.progress.usage,
 		exitCode: null,
 		signal: null,
@@ -536,7 +542,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 		name: "delegate_start",
 		label: "Delegate Goal",
 		description:
-			"Run one goal in a fresh child process and return its verified outcome. Use it for two or more independent workstreams, a long exploration or build loop that would flood this context, or a mechanical job on a cheaper model. Waits inline by default; wait: false returns a handle.",
+			"Run one goal in a fresh child process and return its verified outcome. Use for independent workstreams, a long exploration or build loop, or mechanical work on a cheaper model. Waits inline by default; wait: false returns a handle.",
 		promptSnippet: "Run a goal in a fresh child agent and get the verified outcome back",
 		promptGuidelines: [
 			"Delegate when a task splits into two or more independent workstreams, or when a loop would take more than about fifteen tool calls here.",
@@ -557,7 +563,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			),
 			wait: Type.Optional(
 				Type.Boolean({
-					description: "Hold the call until the child settles (default true, capped by timeoutMinutes). false returns a live handle at once.",
+					description: "Hold the call until the child settles (default true; capped by timeoutMinutes or 4h). false returns a live handle.",
 				}),
 			),
 			worktree: Type.Optional(
@@ -573,20 +579,21 @@ export default function delegateExtension(pi: ExtensionAPI) {
 					verifyJson: Type.Optional(Type.Boolean({ description: "Read verify stdout as the result." })),
 					allowSharedWrite: Type.Optional(Type.Boolean({ description: "Accept a second writer in this checkout." })),
 					context: Type.Optional(Type.String({ description: "Context sharing: fresh, fork, or exact." })),
-					maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_MAX_TURNS, description: "Model turns. Default 150." })),
+					maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_MAX_TURNS, description: "Model turns. Default unlimited." })),
 					timeoutMinutes: Type.Optional(
-						Type.Number({ minimum: 1, maximum: MAX_TIMEOUT_MINUTES, description: "Active-time cap and the wait ceiling. Default 60." }),
+						Type.Number({ minimum: 1, maximum: MAX_TIMEOUT_MINUTES, description: "Active-time cap and wait ceiling. Default unlimited." }),
 					),
-					maxCostUsd: Type.Optional(Type.Number({ minimum: 0, description: "Spend cap for this run, in USD. 0 disables it." })),
+					maxCostUsd: Type.Optional(Type.Number({ minimum: 0, description: "Spend cap in USD. 0 disables." })),
 					maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_MAX_DEPTH, description: "Delegation depth; 0 disables nesting." })),
-					model: Type.Optional(Type.String({ description: "Child model as provider/id. Defaults to this session's model." })),
+					model: Type.Optional(Type.String({ description: "Child model as provider/id. Default: session model." })),
+					thinking: Type.Optional(Type.String({ description: "Child thinking: off, minimal, low, medium, high, xhigh, max." })),
 					tools: Type.Optional(Type.String({ description: "Child tool allowlist, e.g. read,grep." })),
 					cwd: Type.Optional(Type.String({ description: "Child working directory. Defaults to the session directory." })),
 					scope: Type.Optional(Type.String({ description: "session (default) dies with Pi; workspace outlives Pi." })),
 					isolated: Type.Optional(Type.Boolean({ description: "Drop ambient extensions, skills, MCP servers, and context files." })),
-					resumeFrom: Type.Optional(Type.String({ description: "Continue a previous run. Inherits its contract." })),
+					resumeFrom: Type.Optional(Type.String({ description: "Continue a previous run; inherits its contract." })),
 					resultSchema: Type.Optional(
-						Type.Record(Type.String(), Type.Any(), { description: "JSON Schema for the structured result delegate_complete must return." }),
+						Type.Record(Type.String(), Type.Any(), { description: "JSON Schema for the structured result." }),
 					),
 				}),
 			),
@@ -605,6 +612,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (options.scope && options.scope !== "session" && options.scope !== "workspace") {
 				throw new Error("scope must be session or workspace.");
 			}
+			const thinking = normalizeThinkingLevel(options.thinking);
 			if (params.worktree && !gitAvailable()) {
 				throw new Error("worktree: true needs git on PATH, and git did not run.");
 			}
@@ -633,6 +641,11 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			if (contextMode === "exact" && options.model) {
 				throw new Error('context: "exact" cannot be combined with an explicit model: the captured payload fixes the model, provider, and api.');
 			}
+			if (contextMode === "exact" && thinking !== undefined) {
+				throw new Error(
+					'context: "exact" cannot be combined with an explicit thinking level: the captured payload fixes the model, provider, and thinking fields.',
+				);
+			}
 			const registry = registryFor(ctx);
 			const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
 			const timeoutMinutes = options.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
@@ -641,7 +654,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			// is a handle, so `wait: false` does not hold the call at all: a start
 			// that cannot spawn has already failed synchronously by the time
 			// registry.start() returns.
-			const inlineSettleMs = params.wait === false ? 0 : Math.round(timeoutMinutes * 60_000);
+			const inlineSettleMs = params.wait === false ? 0 : timeoutMinutes > 0 ? Math.round(timeoutMinutes * 60_000) : MAX_WAIT_MS;
 			const handle = await registry.start({
 				goal,
 				doneWhen: params.doneWhen,
@@ -653,6 +666,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				resultSchema: options.resultSchema,
 				maxDepth: requestedMaxDepth,
 				model: options.model,
+				thinking,
 				tools: options.tools,
 				cwd,
 				scope: options.scope === "workspace" ? "workspace" : "session",
@@ -675,7 +689,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 				onProgress: (progress, _status, runId) => {
 					const preview = progress.lastText ? " · " + progress.lastText.slice(0, 90) : "";
 					onUpdate?.({
-						content: [{ type: "text", text: "delegate " + progress.turns + "/" + maxTurns + " turns" + preview }],
+						content: [{ type: "text", text: "delegate " + formatTurns(progress.turns, maxTurns) + preview }],
 						details: { runId, turns: progress.turns, maxTurns },
 					});
 					refreshStatus(ctx, registry);
@@ -708,7 +722,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 			const text = [
 				"delegate started · " + handle.runId + " · " + (handle.model ?? "default model"),
 				"Goal: " + goal,
-				"Budget: " + maxTurns + " turns, " + timeoutMinutes + " minutes" + verifyNote,
+				"Budget: " + formatBudget(maxTurns, timeoutMinutes) + verifyNote,
 				...(handle.resumeSession ? ["Continues session: " + handle.resumeSession] : []),
 				"",
 				nextStep,

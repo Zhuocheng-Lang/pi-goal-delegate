@@ -17,7 +17,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { MAX_MAX_DEPTH, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, shortGoal } from "./contract.ts";
+import { formatBudget, formatTurns, MAX_MAX_DEPTH, MAX_MAX_TURNS, MAX_TIMEOUT_MINUTES, normalizeThinkingLevel, shortGoal } from "./contract.ts";
 import { formatDoctor, type DoctorReport } from "./doctor.ts";
 import { readTail } from "./events.ts";
 import { auditResultSchema } from "./result-schema.ts";
@@ -85,8 +85,9 @@ const USAGE = [
 	"",
 	"Options:",
 	"  --model <provider/id>  child model (default: this session model, passed explicitly)",
-	"  --turns <n>            max model turns, 1-500 (default 150)",
-	"  --minutes <n>          wall-clock cap, 1-240 (default 60)",
+	"  --thinking <level>     child thinking level: off, minimal, low, medium, high, xhigh, max",
+	"  --turns <n>            max model turns, 1-500 (default unlimited)",
+	"  --minutes <n>          active-time cap, 1-240 (default unlimited)",
 	"  --done <criteria>      explicit completion criteria",
 	"  --context <facts>      only what the child cannot discover itself",
 	"  --tools <list>         child tool allowlist, e.g. read,grep",
@@ -123,6 +124,7 @@ const KNOWN_FLAGS = new Set([
 	"worktree",
 	"resume",
 	"cwd",
+	"thinking",
 	"wait",
 	"background",
 ]);
@@ -349,7 +351,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 					readLog: () => readTailSync(join(handle.runDir, "child.jsonl"), LOG_TAIL_BYTES),
 					status: () => {
 						const current = registry.get(runId);
-						return current ? `${current.status} · ${current.progress.turns}/${current.maxTurns} turns` : undefined;
+						return current ? `${current.status} · ${formatTurns(current.progress.turns, current.maxTurns)}` : undefined;
 					},
 					onSteer: (text) => {
 						void registry.send(runId, text).catch(() => undefined);
@@ -498,6 +500,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 		let scope: "session" | "workspace";
 		let isolated: boolean;
 		let worktree: boolean;
+		let thinking: string | undefined;
 		// Undefined means "whatever the session mode implies": a TUI keeps working
 		// and takes the completion message, print mode has nothing else to live for.
 		let waitMode: boolean | undefined;
@@ -545,6 +548,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			}
 			scope = requestedScope === "workspace" ? "workspace" : "session";
 			isolated = booleanFlag(parsed.flags.isolated, false, "isolated");
+			thinking = normalizeThinkingLevel(parsed.flags.thinking);
 		} catch (error) {
 			emitTo(ctx, (error as Error).message, "error");
 			return;
@@ -565,6 +569,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			maxDepth,
 			resultSchema,
 			model: parsed.flags.model,
+			thinking,
 			tools: parsed.flags.tools,
 			cwd: runCwd,
 			scope,
@@ -582,7 +587,7 @@ export function registerDelegateCommand(pi: ExtensionAPI, options: DelegateComma
 			[
 				`delegate started · ${handle.runId}`,
 				`Goal: ${shortGoal(parsed.goal, 90)}`,
-				`Budget: ${maxTurns} turns, ${timeoutMinutes} minutes, depth ${maxDepth}, scope ${scope}${isolated ? ", isolated" : ""}${worktree ? ", own worktree" : ""}${maxCostUsd > 0 ? `, \$${maxCostUsd} cap` : ""}`,
+				`Budget: ${formatBudget(maxTurns, timeoutMinutes)}, depth ${maxDepth}, scope ${scope}${isolated ? ", isolated" : ""}${worktree ? ", own worktree" : ""}${maxCostUsd > 0 ? `, \$${maxCostUsd} cap` : ""}`,
 				"The result is posted into this session when the child settles.",
 			].join("\n"),
 		);

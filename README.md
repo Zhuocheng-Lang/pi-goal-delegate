@@ -56,9 +56,9 @@ workstream is not a reason to delegate.
 | **Inline** (default, `wait: true`) | `delegate_start` holds the call open until the child settles and returns the outcome. | Inside `codemode`, in a fan-out, or in an active `/goal`. |
 | **Handle** (`wait: false`) | The call returns a live handle as soon as the run is admitted; the settle later arrives as a `delegate-completion` message. | When the parent has other work to do, or the session should go idle while the child runs. |
 
-The inline wait is bounded by the run's own budget, so no call can outlive the
-delegation it waits for. Two things can still end the wait early, and neither one
-touches the child:
+The inline wait is bounded by the run's own budget (four hours when the run has
+no time cap), so no call can outlive the delegation it waits for. Two things can
+still end the wait early, and neither one touches the child:
 
 - The caller aborts the tool call, for example when a `codemode` script reaches
   its `timeout_ms` deadline.
@@ -136,11 +136,12 @@ Four tools, one seam: start a run, inspect or wait for runs, steer a run, stop a
 
 | `options` field | Default | Meaning |
 |---|---|---|
-| `maxTurns` | 150 | Model turns. One turn is one assistant response plus its tool calls. |
-| `timeoutMinutes` | 60 | Active-time cap, and therefore the ceiling on an inline wait. The child enforces it too; a host suspend spends neither. |
-| `maxCostUsd` | `PI_DELEGATE_MAX_COST_USD` | Cumulative spend cap for this run, from provider usage cost. 0 disables it. |
+| `maxTurns` | unlimited | Model turns, 1-500 when set. One turn is one assistant response plus its tool calls. |
+| `timeoutMinutes` | unlimited | Active-time cap, 1-240 when set, and the ceiling on an inline wait. The child enforces it too; a host suspend spends neither. |
+| `maxCostUsd` | `PI_DELEGATE_MAX_COST_USD` | Cumulative spend cap for this run, from provider usage cost. 0 (the default) disables it. |
 | `maxDepth` | 0 | Maximum absolute delegation-tree depth, 0-3. Zero disables nested delegation. |
 | `model` | parent model | `provider/id`, passed to the child explicitly (see [Model](#model)). |
+| `thinking` | session level | Child thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (see [Model](#model)). Refused with `context: "exact"`. |
 | `tools` | inherited | Allowlist for the child. The protocol tools, and `codemode` when the parent has it, are always kept. |
 | `cwd` | session cwd | Working directory for the child. |
 | `scope` | `session` | `session` dies with Pi and survives `/reload`; `workspace` outlives Pi and is re-adopted. |
@@ -246,7 +247,7 @@ protocol.
 | `blocked` | child | `delegate_blocked`. The outcome carries `needs`, not `evidence`. |
 | `no_progress` | child or parent | Circuit breaker: repeated identical call, consecutive failures, or two identical no-tool turns. |
 | `limit` | child or parent | Turn budget or spend cap reached. The child fences itself before the next request; the parent's copy of the rule is a runaway net with a two-turn grace. |
-| `timeout` | parent and child | Active time, plus a parent-side backstop. The parent enforces the budget with the ladder and ends a run that is awake but silent past `PI_DELEGATE_BACKSTOP_GRACE_MS`; the child enforces the budget on its own for `workspace` runs. |
+| `timeout` | parent and child | When `timeoutMinutes` is set: active time, plus a parent-side backstop. The parent enforces the budget with the ladder and ends a run that is awake but silent past `PI_DELEGATE_BACKSTOP_GRACE_MS`; the child enforces the budget on its own for `workspace` runs. An unlimited run has no timeout. |
 | `aborted` | parent | `delegate_cancel`. |
 | `error` | parent | Spawn failure, child crash, provider error, `model-unavailable`, a `quota-exhausted` notice, an `exact-mismatch`, or no verdict at all. |
 | `lost` | parent | An adopted workspace record with no exit and no provable liveness. Never reported as complete. |
@@ -306,13 +307,15 @@ the successful child-side gate separately from the parent's `verification` recor
 
 ## Budgets
 
-`maxTurns` counts model turns. Recorded delegations measure from 25 to 296 turns,
-with a median of 110, so the default is 150 and the hard maximum is 500.
+`maxTurns` counts model turns, with a hard maximum of 500 when set. Recorded
+delegations measured from 25 to 296 turns, with a median of 110; a fixed default
+stopped healthy work, so turns are unlimited by default. `timeoutMinutes` is
+unlimited by default too and accepts 1-240 when set; it bounds the inline wait as
+well, so one number answers both questions. `maxCostUsd` is likewise off by
+default. An uncapped run ends only when the child completes, a circuit breaker
+fires, an inherited parent deadline expires, or the caller cancels it.
 
-`timeoutMinutes` defaults to 60, which keeps about 90% of recorded runs inside the
-cap. It bounds the inline wait as well, so one number answers both questions.
-
-The deadline is measured in **active time**, not wall-clock time. An event, log
+When a deadline is set, it is measured in **active time**, not wall-clock time. An event, log
 growth, or CPU progress in the child's tree while a tool call is open is evidence
 that work is happening; a laptop that suspends for two hours produces none, and
 charges none. A single gap is clamped (`PI_DELEGATE_MAX_GAP_MS`, default 60000) so a
@@ -337,7 +340,7 @@ the live runs named:
 
 ```text
 Too many live delegations: 4 of 4 already running.
-  - dl_mx38p4q3_e48a8e01 (2m03s, 41/150 turns)
+  - dl_mx38p4q3_e48a8e01 (2m03s, 41 turns)
 Wait for one to settle, cancel one with delegate_cancel, or raise
 PI_DELEGATE_MAX_LIVE (currently 4, maximum 32).
 ```
@@ -458,9 +461,10 @@ Everything the caller omits is inherited from the previous run's `spec.json`:
 continues the same session, and a different request shape for the same session is a
 different prompt prefix, which invalidates the provider's cache.
 
-Precedence is the caller, then the resumed run, then this session's own model. The
-session's model is a fallback and not a choice, so a run started on a cheaper model
-keeps it across a resume instead of silently reverting to the parent's.
+Precedence is the caller, then the resumed run, then this session's own model and
+thinking level. The session's values are a fallback and not a choice, so a run
+started on a cheaper model or a different thinking level keeps it across a resume
+instead of silently reverting to the parent's.
 
 ## Context sharing
 
@@ -487,7 +491,8 @@ a 1-token cap, or 16 on OpenAI Responses - never overwrites it. At admission the
 capture is pinned into the run directory, and the run degrades to `fork` with a
 reason when there is no capture (`no-capture`) or the api cannot be spliced
 (`api:<name>`). An explicit `model` is refused with `exact`: the capture fixes the
-model, provider, and api.
+model, provider, and api; an explicit `thinking` level is refused for the same
+reason, because the captured payload already fixes the thinking fields.
 
 Inside the child, `before_provider_request` splices
 `[...parentConversation, ...childConversation]` onto the pinned payload and keeps
@@ -516,6 +521,13 @@ level with `--thinking`. Inheritance by omission does not work: a child started
 without `--model` falls back to `settings.json` `defaultModel`, which is not the
 parent session model. `modelSource` in the outcome records which one ran:
 `explicit`, `inherited`, or `default`.
+
+`options.thinking` selects the child's reasoning effort for a run: `off`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Without it, a resume keeps
+the previous run's level and a fresh run takes this session's `getThinkingLevel()`.
+With `context: "exact"`, the captured payload fixes the thinking fields, so an
+explicit level is refused like an explicit model. The outcome records `thinking`
+beside `model` and `modelSource`.
 
 ## Accounting
 
@@ -583,7 +595,7 @@ answer asks at all: built-in tools only, no ambient extension, skill, MCP server
 
 ```text
 /delegate Fix the login error handling and add a regression test --turns 60
-/delegate Update every caller of parseConfig --done "tests pass" --model mistral/ministral-8b-latest
+/delegate Update every caller of parseConfig --done "tests pass" --model mistral/ministral-8b-latest --thinking high
 /delegate                       list delegations in this session
 /delegate read <id|prefix>      one run in full
 /delegate inspect <id|prefix>   watch one run's transcript live
@@ -608,12 +620,13 @@ delegate rows used to jump above and below another extension's powerline bar
 depending on how often a child emitted an event.
 
 Options may appear anywhere, as `--name value` or `--name=value`: `--model`,
-`--turns`, `--minutes`, `--cost`, `--done`, `--context`, `--verify`, `--tools`,
-`--scope`, `--isolated`, `--worktree`, `--resume`, `--cwd`, `--depth`, `--schema`,
-`--wait`, `--background`. The command accepts what the tool schema accepts:
-`--turns` is 1-500, `--minutes` is 1-240, and a relative `--cwd` resolves against the
-session directory rather than the process working directory. A bare `--` ends option
-parsing, so a goal may contain its own `--words`.
+`--thinking`, `--turns`, `--minutes`, `--cost`, `--done`, `--context`, `--verify`,
+`--tools`, `--scope`, `--isolated`, `--worktree`, `--resume`, `--cwd`, `--depth`,
+`--schema`, `--wait`, `--background`. The command accepts what the tool schema
+accepts: `--thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`; `--turns` is 1-500; `--minutes` is 1-240; and a relative `--cwd` resolves
+against the session directory rather than the process working directory. A bare `--`
+ends option parsing, so a goal may contain its own `--words`.
 
 In the TUI the command returns as soon as the run is admitted and the settle arrives
 as a completion message; `--wait` holds it open instead. In print mode it waits for
@@ -633,7 +646,7 @@ delegate doctor
   live         ok    1 live of 4 · dl_mx38p4q3_e48a8e01
   retention    warn  3 of 14 records would be removed by the next prune: dl_1, dl_2, dl_3
                       PI_DELEGATE_MAX_RUNS, PI_DELEGATE_RETENTION_DAYS and PI_DELEGATE_MAX_BYTES set the policy
-  limits       ok    max live 4 of 32 · spend cap off · verify timeout 120s · run cap 240 minutes
+  limits       ok    max live 4 of 32 · spend cap off · verify timeout 120s · budget unlimited by default (caps up to 500 turns / 240 minutes)
   session      ok    s_abc123 in /repo · top-level session
   containment  ok    linux: procfs identity, tag scan, group fence
 ```
@@ -727,7 +740,7 @@ is predictable rather than a surprise.
 | `PI_DELEGATE_MIN_FREE_MB` | Refuse admission below this much available memory. Default 0 (off). Reads Linux `MemAvailable`, macOS `vm_stat`, or Windows `FreeVirtualMemory`. |
 | `PI_DELEGATE_STALL_MS` | Silence before a run is reported as stalled. Default 600000. |
 | `PI_DELEGATE_MAX_GAP_MS` | The largest single gap active time may charge. Default 60000, which is what keeps a host suspend out of the budget. |
-| `PI_DELEGATE_BACKSTOP_GRACE_MS` | Awake time a run may hold past its active budget before the parent ends it as `timeout`. Default 300000. Active time cannot fire while a child sits in one call that neither streams nor burns CPU, so this is what stops a silent run from holding a slot forever. It is charged with host sleep removed. |
+| `PI_DELEGATE_BACKSTOP_GRACE_MS` | Awake time a capped run may hold past its active budget before the parent ends it as `timeout`. Default 300000. Active time cannot fire while a child sits in one call that neither streams nor burns CPU, so this stops a silent capped run from holding a slot forever; an unlimited run has no backstop. Charged with host sleep removed. |
 | `PI_DELEGATE_EXHAUSTED_PATTERNS` | Regular expressions for provider soft-quota notices, one per line or semicolon (a comma belongs to a quantifier). A tool-free assistant reply that matches in its first 240 characters ends the run as `error` (`quota-exhausted`) instead of becoming a turn; an exact child's completion JSON is never treated as a notice. |
 | `PI_DELEGATE_EXACT_CAPTURE` | Set to `0` to stop recording provider payloads for `context: "exact"`. |
 | `PI_DELEGATE_MODEL_WAIT_MS` | How long the child waits for its selected model to match its spec before aborting. Default 5000. |

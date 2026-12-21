@@ -15,34 +15,40 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import {
+	activeBudgetMs,
 	activeStall,
 	addUsage,
 	backstopGraceMsFromEnv,
 	budgetSummary,
 	buildGoalPrompt,
+	DEFAULT_MAX_COST_USD,
+	DEFAULT_MAX_TURNS,
+	DEFAULT_TIMEOUT_MINUTES,
 	emptyActiveClock,
 	emptyAwakeClock,
-	noteAwake,
-	formatCost,
-	MAX_MAX_TURNS,
-	MAX_TIMEOUT_MINUTES,
-	noteActiveCpu,
-	maxGapMsFromEnv,
-	noteActiveEvidence,
-	stallMsFromEnv,
-	DEFAULT_MAX_COST_USD,
 	emptyProgress,
 	emptyUsage,
+	formatCost,
 	formatDuration,
+	formatTurns,
 	formatUsage,
 	isTerminal,
-	type ActiveClock,
-	type AwakeClock,
+	isThinkingLevel,
+	MAX_MAX_TURNS,
+	MAX_TIMEOUT_MINUTES,
 	MAX_WAIT_MS,
+	maxGapMsFromEnv,
+	noteActiveCpu,
+	noteActiveEvidence,
+	noteAwake,
+	normalizeThinkingLevel,
 	parentBudgetVerdict,
 	PROTOCOL_TOOLS,
 	shortGoal,
+	stallMsFromEnv,
 	verifiedStatus,
+	type ActiveClock,
+	type AwakeClock,
 	type BudgetLimits,
 	type BudgetVerdict,
 	type ContainmentVerdict,
@@ -239,6 +245,8 @@ export interface RunOutcome {
 	sessionFile?: string;
 	model?: string;
 	modelSource: RunSpec["modelSource"];
+	/** The thinking level the child ran with. */
+	thinking?: string;
 	usage: Usage;
 	exitCode: number | null;
 	signal: string | null;
@@ -272,8 +280,10 @@ export interface StartRequest {
 	goal: string;
 	doneWhen?: string;
 	context?: string;
-	maxTurns: number;
-	timeoutMinutes: number;
+	/** 0 or omitted is unlimited. */
+	maxTurns?: number;
+	/** 0 or omitted is unlimited. */
+	timeoutMinutes?: number;
 	maxCostUsd?: number;
 	resultSchema?: Record<string, unknown>;
 	/** Absolute position and maximum for this delegation tree. */
@@ -365,6 +375,7 @@ export interface RunHandle {
 	readonly scope: RunScope;
 	readonly maxTurns: number;
 	readonly model?: string;
+	readonly thinking?: string;
 	readonly progress: RunProgress;
 	outcome?: RunOutcome;
 	readonly startedAt: number;
@@ -522,8 +533,13 @@ export function stateExit(paths: RunPaths): ExitRecord | undefined {
 function budgetLimits(spec: RunSpec): BudgetLimits {
 	// The wall-clock deadline becomes the active budget it always meant: the same
 	// number of minutes of work, and nothing charged for a suspended host.
-	const planned = Math.max(0, spec.deadline - spec.createdAt);
-	return { maxTurns: spec.maxTurns, deadline: spec.deadline, maxCostUsd: spec.maxCostUsd ?? 0, maxActiveMs: planned };
+	const planned = activeBudgetMs(spec.deadline, spec.createdAt);
+	return {
+		maxTurns: spec.maxTurns ?? 0,
+		deadline: spec.deadline,
+		maxCostUsd: spec.maxCostUsd ?? 0,
+		...(planned !== undefined ? { maxActiveMs: planned } : {}),
+	};
 }
 
 /**
@@ -643,6 +659,7 @@ async function seal(runtime: Runtime, handle: RunHandle): Promise<RunOutcome> {
 		sessionFile: result?.sessionFile,
 		model: runtime.spec.model,
 		modelSource: runtime.spec.modelSource,
+		thinking: runtime.spec.thinking,
 		usage,
 		exitCode: exit?.exitCode ?? null,
 		signal: exit?.signal ?? null,
@@ -909,18 +926,23 @@ function contextEnv(context: ContextPlan): Record<string, string> | undefined {
 
 function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {
 	const paths = runPaths(runId);
+	const createdAt = Date.now();
+	const timeoutMinutes = request.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
+	const ownDeadline = timeoutMinutes > 0 ? createdAt + timeoutMinutes * 60_000 : undefined;
+	const parentDeadline =
+		typeof request.parentDeadline === "number" && Number.isFinite(request.parentDeadline) && request.parentDeadline > 0
+			? request.parentDeadline
+			: undefined;
+	const deadline = ownDeadline !== undefined && parentDeadline !== undefined ? Math.min(ownDeadline, parentDeadline) : (ownDeadline ?? parentDeadline ?? 0);
 	return {
 		version: 1,
 		runId,
 		goal: request.goal,
 		doneWhen: request.doneWhen,
 		context: request.context,
-		maxTurns: request.maxTurns,
-		timeoutMinutes: request.timeoutMinutes,
-		deadline: Math.min(
-			Date.now() + request.timeoutMinutes * 60_000,
-			request.parentDeadline ?? Number.POSITIVE_INFINITY,
-		),
+		maxTurns: request.maxTurns ?? DEFAULT_MAX_TURNS,
+		timeoutMinutes,
+		deadline,
 		resultPath: paths.result,
 		inboxPath: paths.inbox,
 		inboxAckPath: paths.inboxAck,
@@ -942,7 +964,7 @@ function buildSpec(runId: string, request: StartRequest, cwd: string): RunSpec {
 		preserveIndex: request.preserveIndex,
 		expectChanges: request.expectChanges,
 		verifyJson: request.verifyJson,
-		createdAt: Date.now(),
+		createdAt,
 	};
 }
 
@@ -1021,9 +1043,11 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number, sourceP
 				// slot forever. Awake time advances on this tick whether the run said
 				// anything or not, and it is charged with host sleep removed, so the
 				// only thing this can end is a run that is really there and really idle.
+				// An unlimited run has no active budget to expire, so it has no backstop.
+				const limits = budgetLimits(runtime.spec);
 				const awakeMs = noteAwake(runtime.awake);
-				const awakeLimit = Math.max(0, budgetLimits(runtime.spec).maxActiveMs ?? 0) + runtime.backstopGraceMs;
-				if (awakeMs > awakeLimit && !runtime.killReason) {
+				const awakeLimit = limits.maxActiveMs !== undefined ? limits.maxActiveMs + runtime.backstopGraceMs : undefined;
+				if (awakeLimit !== undefined && awakeMs > awakeLimit && !runtime.killReason) {
 					runtime.killDetail = [
 						`The run produced no evidence for ${formatDuration(awakeMs)} of awake time, past its ${formatDuration(awakeLimit)} backstop.`,
 						"The active budget is not spent: a blocked call does not spend it. Reading the child log shows what it is waiting on.",
@@ -1037,7 +1061,6 @@ function watch(runtime: Runtime, handle: RunHandle, startOffset: number, sourceP
 				// enforces, plus a grace, so this is a runaway net rather than a
 				// second, tighter budget. Time here is active time, which is why a
 				// suspending laptop no longer kills a run that worked for minutes.
-				const limits = budgetLimits(runtime.spec);
 				const verdict: BudgetVerdict = parentBudgetVerdict(limits, {
 					turns: progress.turns,
 					cost: progress.usage.cost,
@@ -1178,6 +1201,7 @@ function settledHandle(paths: RunPaths, spec: RunSpec, outcome: RunOutcome): Run
 		scope: spec.scope,
 		maxTurns: spec.maxTurns,
 		model: spec.model,
+		thinking: spec.thinking,
 		progress: emptyProgress(),
 		outcome,
 		startedAt: spec.createdAt,
@@ -1243,7 +1267,14 @@ export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 	// Inheritance first: what the child is depends on the run it continues, and
 	// the request digest has to describe the child that will exist.
 	const request: StartRequest = { ...inheritFromResume(incoming) };
-	request.thinking = request.thinking ?? request.defaultThinking ?? "off";
+	request.maxTurns = request.maxTurns ?? DEFAULT_MAX_TURNS;
+	request.timeoutMinutes = request.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
+	request.thinking =
+		request.thinking !== undefined
+			? (normalizeThinkingLevel(request.thinking) ?? "off")
+			: isThinkingLevel(request.defaultThinking)
+				? request.defaultThinking
+				: "off";
 	// The session's model is the last resort, after the caller's choice and the
 	// resumed run's own: filling it in earlier made "inherited" mean two
 	// different things and cost a resumed child its prompt cache.
@@ -1359,6 +1390,7 @@ export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 		scope: spec.scope,
 		maxTurns: spec.maxTurns,
 		model: spec.model,
+		thinking: spec.thinking,
 		progress,
 		startedAt: spec.createdAt,
 		canReap: true,
@@ -1670,7 +1702,7 @@ export function formatOutcome(outcome: RunOutcome): string {
 	const usage = formatUsage(outcome.usage);
 	const head = [
 		`delegate ${outcome.status}`,
-		`${outcome.turns}/${outcome.maxTurns} turns`,
+		formatTurns(outcome.turns, outcome.maxTurns),
 		formatDuration(outcome.durationMs),
 		usage,
 	].filter(Boolean).join(" · ");
@@ -1791,13 +1823,16 @@ export function transitionHints(outcome: RunOutcome): string[] {
 		}
 		case "limit":
 		case "timeout": {
-			const cap = `${outcome.turns}/${outcome.maxTurns} turns`;
+			const cap = formatTurns(outcome.turns, outcome.maxTurns);
 			const cost = outcome.usage.cost > 0 ? ` · ${formatCost(outcome.usage.cost)} spent` : "";
-			const wall = ` · ${formatDuration(outcome.durationMs)} of ${outcome.timeoutMinutes ?? "?"} minutes`;
+			const wall =
+				outcome.timeoutMinutes && outcome.timeoutMinutes > 0
+					? ` · ${formatDuration(outcome.durationMs)} of ${outcome.timeoutMinutes} minutes`
+					: ` · ${formatDuration(outcome.durationMs)}`;
 			const next =
 				outcome.status === "limit"
 					? resume({ options: { maxTurns: Math.min(MAX_MAX_TURNS, outcome.maxTurns * 2) } })
-					: resume({ options: { timeoutMinutes: Math.min(MAX_TIMEOUT_MINUTES, Math.max(1, Math.round((outcome.timeoutMinutes ?? 60) * 2))) } });
+					: resume({ options: { timeoutMinutes: Math.min(MAX_TIMEOUT_MINUTES, Math.max(1, Math.round((outcome.timeoutMinutes && outcome.timeoutMinutes > 0 ? outcome.timeoutMinutes : 60) * 2))) } });
 			return [
 				"",
 				`Budget: ${cap}${cost}${wall}`,

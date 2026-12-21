@@ -5,7 +5,7 @@ description: Hand one goal to a fresh child agent with its own context window an
 
 # Delegation
 
-One call hands a goal to a child Pi process with its own context, budget, and
+One call hands a goal to a child process with its own context, budget, and
 completion contract. Fan out in `codemode`; every outcome prints its next step.
 
 ## Delegate when one is true
@@ -27,7 +27,7 @@ state a child would collide with.
   `unverified`.
 - `context`: only what the child cannot discover.
 - `worktree: true` when two children would edit one checkout.
-- `options`: `model`, `tools`, `resultSchema`, `maxTurns`, `maxCostUsd`,
+- `options`: `model`, `thinking`, `tools`, `resultSchema`, `maxTurns`, `maxCostUsd`,
   `timeoutMinutes`, `isolated`, `scope: "workspace"`, `maxDepth`, `resumeFrom`,
   `context: "fork" | "exact"`, `request`.
 
@@ -48,7 +48,7 @@ return outcomes.map(({ runId, status, verified, summary, integration }) => ({
 }));
 ```
 
-Raise `timeout_ms` above the fan-out: an interrupted wait leaves the child running.
+Raise `timeout_ms` above the fan-out: an interrupted wait leaves it running.
 
 ## Steering and status
 

@@ -20,12 +20,16 @@ import {
 	COMPLETION_MESSAGE_LIMIT,
 	DEFAULT_MAX_COST_USD,
 	DEFAULT_MAX_LIVE,
+	DEFAULT_MAX_TURNS,
+	DEFAULT_TIMEOUT_MINUTES,
 	formatDuration,
+	formatTurns,
 	formatUsage,
 	isFailure,
 	isTerminal,
 	MAX_MAX_LIVE,
 	MAX_WAIT_MS,
+	normalizeThinkingLevel,
 	shortGoal,
 	type ContainmentVerdict,
 	type RunProgress,
@@ -158,8 +162,8 @@ export interface StartOptions {
 	goal: string;
 	doneWhen?: string;
 	context?: string;
-	maxTurns: number;
-	timeoutMinutes: number;
+	maxTurns?: number;
+	timeoutMinutes?: number;
 	model?: string;
 	thinking?: string;
 	tools?: string;
@@ -325,6 +329,7 @@ function liveOutcome(handle: RunHandle): RunOutcome {
 		summary: handle.progress.lastText,
 		model: handle.model,
 		modelSource: handle.model ? "explicit" : "default",
+		thinking: handle.thinking,
 		usage: handle.progress.usage,
 		exitCode: null,
 		signal: null,
@@ -468,7 +473,15 @@ export class RunRegistry {
 		const spendCap = options.maxCostUsd ?? (this.host.depth !== undefined ? (this.host.maxCostUsd ?? 0) : maxCostUsd());
 		const refusal = attenuationRefusal(this.host, { maxDepth: requestedMaxDepth, maxCostUsd: spendCap });
 		if (refusal) throw new Error(refusal);
-		options = { ...options, maxDepth: requestedMaxDepth, maxCostUsd: spendCap };
+		const thinking = normalizeThinkingLevel(options.thinking);
+		options = {
+			...options,
+			maxTurns: options.maxTurns ?? DEFAULT_MAX_TURNS,
+			timeoutMinutes: options.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES,
+			maxDepth: requestedMaxDepth,
+			maxCostUsd: spendCap,
+			thinking,
+		};
 		const live = maxLive();
 		if (this.runningCount + this.reserved >= live) {
 			throw new Error(this.admissionRefusal(live));
@@ -556,8 +569,8 @@ export class RunRegistry {
 			goal: options.goal,
 			doneWhen: options.doneWhen,
 			context: options.context,
-			maxTurns: options.maxTurns,
-			timeoutMinutes: options.timeoutMinutes,
+			maxTurns: options.maxTurns ?? DEFAULT_MAX_TURNS,
+			timeoutMinutes: options.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES,
 			maxCostUsd: options.maxCostUsd ?? maxCostUsd(),
 			resultSchema: options.resultSchema,
 			depth: (this.host.depth ?? -1) + 1,
@@ -625,7 +638,7 @@ export class RunRegistry {
 	private admissionRefusal(limit: number): string {
 		const live = this.list()
 			.filter((handle) => !isTerminal(handle.status))
-			.map((handle) => `${handle.runId} (${formatDuration(Date.now() - handle.startedAt)}, ${handle.progress.turns}/${handle.maxTurns} turns)`);
+			.map((handle) => `${handle.runId} (${formatDuration(Date.now() - handle.startedAt)}, ${formatTurns(handle.progress.turns, handle.maxTurns)})`);
 		return [
 			`Too many live delegations: ${live.length} of ${limit} already running.`,
 			...live.map((line) => `  - ${line}`),
@@ -1084,9 +1097,9 @@ export class RunRegistry {
 		if (live.length > 1) return `delegate: ${live.length} running`;
 		const only = live[0];
 		if (!only) return undefined;
-		const turns = `${only.progress.turns}/${only.maxTurns}`;
+		const turns = formatTurns(only.progress.turns, only.maxTurns);
 		const preview = only.progress.lastText ? ` · ${shortGoal(only.progress.lastText, 40)}` : "";
-		return `delegate ${turns} turns${preview}`;
+		return `delegate ${turns}${preview}`;
 	}
 
 	lines(): string[] {
@@ -1119,7 +1132,7 @@ export class RunRegistry {
 		const progress = handle.progress;
 		return [
 			`delegate ${handle.status}`,
-			`${progress.turns}/${handle.maxTurns} turns`,
+			formatTurns(progress.turns, handle.maxTurns),
 			formatDuration(Date.now() - handle.startedAt),
 			formatUsage(progress.usage),
 		"",

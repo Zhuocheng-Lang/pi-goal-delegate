@@ -4,6 +4,24 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`options.thinking` selects the child's reasoning effort.** It accepts
+  `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`, validates before
+  admission, and is passed to the child with `--thinking`. `/delegate` exposes
+  the same choice as `--thinking <level>`. Omitted, a resume keeps the previous
+  run's level and a fresh run uses this session's thinking level. With
+  `context: "exact"`, an explicit level is refused because the captured payload
+  fixes the thinking fields, just as an explicit `model` already is.
+- **Budgets default to unlimited.** `maxTurns`, `timeoutMinutes`, and
+  `maxCostUsd` all start unset, so a delegation runs until the child completes,
+  a circuit breaker fires, an inherited parent deadline expires, or the caller
+  cancels it. Explicit caps still accept 1-500 turns and 1-240 minutes; an
+  unlimited run carries no deadline and no active-time backstop. The declared
+  prompts state the unlimited budget instead of printing `0`.
+
 ## [0.4.0] - 2026-12-06
 
 Contract, containment, and runtime hardening from `pi-subagents` and

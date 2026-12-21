@@ -532,3 +532,38 @@ test("worker: steering is queued as steer at turn_start, not deferred until sett
 	assert.equal(continuation.options.deliverAs, "followUp");
 	assert.doesNotMatch(continuation.message, /use the streaming parser/, "the same steering is not delivered twice");
 });
+
+
+test("worker: zero turn and time budgets are unlimited", () => {
+	const step = (command) => ({ event: "tool_call", payload: { toolName: "bash", input: { command } } });
+	const { result } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				step("echo one"),
+				{ event: "turn_start" },
+				step("echo two"),
+				{ event: "turn_start" },
+				step("echo three"),
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "finished without a cap" } },
+			],
+		},
+		{ maxTurns: 0, timeoutMinutes: 0, deadline: 0 },
+	);
+	assert.equal(result.status, "complete");
+	assert.equal(result.turns, 3, "the third turn past the old default is allowed");
+});
+
+test("worker: an unlimited run still runs its completion gate", () => {
+	const { result } = runWorker(
+		{
+			steps: [
+				{ event: "turn_start" },
+				{ event: "call_tool", name: "delegate_complete", params: { summary: "done without a time cap" } },
+			],
+		},
+		{ maxTurns: 0, timeoutMinutes: 0, deadline: 0, verify: { command: "true" } },
+	);
+	assert.equal(result.status, "complete");
+	assert.equal(result.childVerification?.exitCode, 0);
+});
