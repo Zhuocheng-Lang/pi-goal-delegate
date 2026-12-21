@@ -14,7 +14,10 @@ All notable changes to this package are recorded here. The format follows
   the same choice as `--thinking <level>`. Omitted, a resume keeps the previous
   run's level and a fresh run uses this session's thinking level. With
   `context: "exact"`, an explicit level is refused because the captured payload
-  fixes the thinking fields, just as an explicit `model` already is.
+  fixes the thinking fields, just as an explicit `model` already is. `model`
+  also accepts Pi's `provider/model:<thinking>` shorthand: the base model is
+  passed to the child and its model check, the suffix sets the thinking level,
+  and an explicit `thinking` level takes precedence, matching Pi's CLI.
 - **Budgets default to unlimited.** `maxTurns`, `timeoutMinutes`, and
   `maxCostUsd` all start unset, so a delegation runs until the child completes,
   a circuit breaker fires, an inherited parent deadline expires, or the caller

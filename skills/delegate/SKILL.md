@@ -10,13 +10,13 @@ completion contract. Fan out in `codemode`; every outcome prints its next step.
 
 ## Delegate when one is true
 
-- **Fan-out >= 2.** The task splits into independent workstreams.
+- **Fan-out >= 2.** Task splits into independent workstreams.
 - **Long loop.** Exploration, reverse engineering, or build-and-fix that would
   take more than about fifteen tool calls here.
 - **Cheaper mechanical work.** A specified rename, migration, or test backfill
   under a `verify` command, on a cheaper `model`.
 
-Work inline for a one-to-five-call edit, work needing the user, or uncommitted
+Work inline for a 1-5-call edit, work needing the user, or uncommitted
 state a child would collide with.
 
 ## The contract
@@ -27,9 +27,9 @@ state a child would collide with.
   `unverified`.
 - `context`: only what the child cannot discover.
 - `worktree: true` when two children would edit one checkout.
-- `options`: `model`, `thinking`, `tools`, `resultSchema`, `maxTurns`, `maxCostUsd`,
-  `timeoutMinutes`, `isolated`, `scope: "workspace"`, `maxDepth`, `resumeFrom`,
-  `context: "fork" | "exact"`, `request`.
+- `options`: `model` (`provider/id:level` works), `thinking`, `tools`, `resultSchema`,
+  `maxTurns`, `maxCostUsd`, `timeoutMinutes`, `isolated`, `scope: "workspace"`,
+  `maxDepth`, `resumeFrom`, `context: "fork" | "exact"`, `request`.
 
 `wait: false` returns a live handle in about a second.
 
@@ -52,5 +52,5 @@ Raise `timeout_ms` above the fan-out: an interrupted wait leaves it running.
 
 ## Steering and status
 
-`delegate_status` waits without cancelling; `delegate_send` steers a running
-child; `delegate_cancel` stops it and reports containment.
+`delegate_status` waits without cancelling; `delegate_send` steers it;
+`delegate_cancel` stops it and reports containment.

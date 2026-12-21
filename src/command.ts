@@ -84,7 +84,7 @@ const USAGE = [
 	"Usage: /delegate <goal> [options]",
 	"",
 	"Options:",
-	"  --model <provider/id>  child model (default: this session model, passed explicitly)",
+	"  --model <provider/id[:thinking]>  child model (default: this session model, passed explicitly)",
 	"  --thinking <level>     child thinking level: off, minimal, low, medium, high, xhigh, max",
 	"  --turns <n>            max model turns, 1-500 (default unlimited)",
 	"  --minutes <n>          active-time cap, 1-240 (default unlimited)",

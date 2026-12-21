@@ -585,7 +585,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
 					),
 					maxCostUsd: Type.Optional(Type.Number({ minimum: 0, description: "Spend cap in USD. 0 disables." })),
 					maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_MAX_DEPTH, description: "Delegation depth; 0 disables nesting." })),
-					model: Type.Optional(Type.String({ description: "Child model as provider/id. Default: session model." })),
+					model: Type.Optional(Type.String({ description: "Child provider/id[:thinking]. Default: session model." })),
 					thinking: Type.Optional(Type.String({ description: "Child thinking: off, minimal, low, medium, high, xhigh, max." })),
 					tools: Type.Optional(Type.String({ description: "Child tool allowlist, e.g. read,grep." })),
 					cwd: Type.Optional(Type.String({ description: "Child working directory. Defaults to the session directory." })),

@@ -600,6 +600,15 @@ test("/delegate inspect is offered in the completion list", async (t) => {
 });
 
 
+test("/delegate accepts Pi's provider/model:thinking model shorthand", async (t) => {
+	delegateEnv(t, { name: "model-thinking" });
+	const cwd = projectDir(t, "cwd");
+	const h = harness(makeRegistry(t, cwd), cwd);
+	const { spec } = await startOne(h, "use shorthand --model faux/cheap:max");
+	assert.equal(spec.model, "faux/cheap");
+	assert.equal(spec.thinking, "max");
+});
+
 test("/delegate accepts --thinking and defaults budgets to unlimited", async (t) => {
 	delegateEnv(t, { name: "thinking" });
 	const cwd = projectDir(t, "cwd");

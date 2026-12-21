@@ -45,6 +45,22 @@ export function normalizeThinkingLevel(value: string | undefined): string | unde
 }
 
 /**
+ * Split Pi's `provider/model:<thinking>` shorthand into its base model and level.
+ *
+ * Pi treats the last colon as the boundary only when the suffix is a valid
+ * thinking level; anything else is part of the model text and left unchanged.
+ */
+export function splitModelThinking(model: string | undefined): { model?: string; thinking?: string } {
+	if (model === undefined) return {};
+	const text = model.trim();
+	const colon = text.lastIndexOf(":");
+	if (colon <= 0) return { model: text };
+	const suffix = text.slice(colon + 1);
+	if (!isThinkingLevel(suffix)) return { model: text };
+	return { model: text.slice(0, colon), thinking: suffix };
+}
+
+/**
  * The ceiling on a tool-call wait: the ceiling on a delegation itself.
  *
  * A wait that outlives the run it waits for is a wait that cannot report a

@@ -140,7 +140,7 @@ Four tools, one seam: start a run, inspect or wait for runs, steer a run, stop a
 | `timeoutMinutes` | unlimited | Active-time cap, 1-240 when set, and the ceiling on an inline wait. The child enforces it too; a host suspend spends neither. |
 | `maxCostUsd` | `PI_DELEGATE_MAX_COST_USD` | Cumulative spend cap for this run, from provider usage cost. 0 (the default) disables it. |
 | `maxDepth` | 0 | Maximum absolute delegation-tree depth, 0-3. Zero disables nested delegation. |
-| `model` | parent model | `provider/id`, passed to the child explicitly (see [Model](#model)). |
+| `model` | parent model | `provider/id`, or Pi's `provider/id:level` shorthand, passed to the child explicitly (see [Model](#model)). |
 | `thinking` | session level | Child thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (see [Model](#model)). Refused with `context: "exact"`. |
 | `tools` | inherited | Allowlist for the child. The protocol tools, and `codemode` when the parent has it, are always kept. |
 | `cwd` | session cwd | Working directory for the child. |
@@ -525,6 +525,10 @@ parent session model. `modelSource` in the outcome records which one ran:
 `options.thinking` selects the child's reasoning effort for a run: `off`,
 `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Without it, a resume keeps
 the previous run's level and a fresh run takes this session's `getThinkingLevel()`.
+Pi's `provider/model:level` shorthand is also accepted in `model` (and
+`/delegate --model`): the suffix sets the same reasoning-effort level, while the
+base `provider/model` is what the child receives and what its model check compares.
+An explicit `thinking` option takes precedence over the suffix, matching Pi's CLI.
 With `context: "exact"`, the captured payload fixes the thinking fields, so an
 explicit level is refused like an explicit model. The outcome records `thinking`
 beside `model` and `modelSource`.
@@ -624,7 +628,8 @@ Options may appear anywhere, as `--name value` or `--name=value`: `--model`,
 `--tools`, `--scope`, `--isolated`, `--worktree`, `--resume`, `--cwd`, `--depth`,
 `--schema`, `--wait`, `--background`. The command accepts what the tool schema
 accepts: `--thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max`; `--turns` is 1-500; `--minutes` is 1-240; and a relative `--cwd` resolves
+`max`; `--model` also accepts the `provider/id:level` shorthand (an explicit
+`--thinking` wins); `--turns` is 1-500; `--minutes` is 1-240; and a relative `--cwd` resolves
 against the session directory rather than the process working directory. A bare `--`
 ends option parsing, so a goal may contain its own `--words`.
 

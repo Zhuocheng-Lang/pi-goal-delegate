@@ -515,3 +515,37 @@ test("surface: exact context refuses an explicit thinking level", async (t) => {
 		/explicit thinking level/,
 	);
 });
+
+
+test("surface: model accepts Pi's provider/model:thinking shorthand as the thinking level", async (t) => {
+	delegateEnv(t, { name: "surface-model-thinking" });
+	const { tool } = surface(t);
+	const started = await tool("delegate_start").execute(
+		"call",
+		{ goal: "think via model", options: { model: "faux/faux-1:high" } },
+		undefined,
+		undefined,
+		stubContext(),
+	);
+	assert.equal(started.structuredContent.status, "complete");
+	const spec = JSON.parse(readFileSync(runPaths(started.structuredContent.runId).spec, "utf8"));
+	assert.equal(spec.model, "faux/faux-1", "the base model is what reaches the child and worker check");
+	assert.equal(spec.thinking, "high", "the suffix sets the child's thinking level");
+	assert.equal(started.structuredContent.model, "faux/faux-1");
+	assert.equal(started.structuredContent.thinking, "high");
+	const modelAt = spec.child.args.indexOf("--model");
+	const thinkingAt = spec.child.args.indexOf("--thinking");
+	assert.equal(spec.child.args[modelAt + 1], "faux/faux-1");
+	assert.equal(spec.child.args[thinkingAt + 1], "high");
+
+	const explicit = await tool("delegate_start").execute(
+		"call",
+		{ goal: "explicit wins", options: { model: "faux/faux-1:high", thinking: "low" } },
+		undefined,
+		undefined,
+		stubContext(),
+	);
+	const explicitSpec = JSON.parse(readFileSync(runPaths(explicit.structuredContent.runId).spec, "utf8"));
+	assert.equal(explicitSpec.model, "faux/faux-1");
+	assert.equal(explicitSpec.thinking, "low", "an explicit thinking level takes precedence over the model suffix");
+});

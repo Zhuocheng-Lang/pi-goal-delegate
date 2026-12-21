@@ -45,6 +45,7 @@ import {
 	parentBudgetVerdict,
 	PROTOCOL_TOOLS,
 	shortGoal,
+	splitModelThinking,
 	stallMsFromEnv,
 	verifiedStatus,
 	type ActiveClock,
@@ -1266,9 +1267,22 @@ async function handleForExisting(runId: string, request: StartRequest): Promise<
 export async function startRun(incoming: StartRequest): Promise<RunHandle> {
 	// Inheritance first: what the child is depends on the run it continues, and
 	// the request digest has to describe the child that will exist.
-	const request: StartRequest = { ...inheritFromResume(incoming) };
+	const explicitThinking = normalizeThinkingLevel(incoming.thinking);
+	const chosenModel = splitModelThinking(incoming.model);
+	const incomingThinking = explicitThinking ?? chosenModel.thinking;
+	const normalizedIncoming: StartRequest = {
+		...incoming,
+		...(incoming.model !== undefined ? { model: chosenModel.model } : {}),
+		...(incomingThinking !== undefined ? { thinking: incomingThinking } : {}),
+	};
+	const request: StartRequest = { ...inheritFromResume(normalizedIncoming) };
 	request.maxTurns = request.maxTurns ?? DEFAULT_MAX_TURNS;
 	request.timeoutMinutes = request.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES;
+	const inheritedModel = splitModelThinking(request.model);
+	if (inheritedModel.thinking !== undefined) {
+		request.model = inheritedModel.model;
+		if (incomingThinking === undefined) request.thinking = inheritedModel.thinking;
+	}
 	request.thinking =
 		request.thinking !== undefined
 			? (normalizeThinkingLevel(request.thinking) ?? "off")
