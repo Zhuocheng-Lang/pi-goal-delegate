@@ -4,7 +4,7 @@ All notable changes to this package are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-21
 
 ### Added
 
@@ -265,6 +265,7 @@ keeps working.
   hoisting, the inline default, the `goal_wait` text, and the `onProgress`
   contract.
 
+[0.4.1]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Zhuocheng-Lang/pi-goal-delegate/compare/v0.2.0...v0.3.1

@@ -644,7 +644,7 @@ a session-scoped child; `--background` returns immediately.
 
 ```text
 delegate doctor
-  manifest     ok    pi-goal-delegate 0.4.0 · 1 extension, 1 skill path
+  manifest     ok    pi-goal-delegate 0.4.1 · 1 extension, 1 skill path
   run root     ok    ~/.pi/agent/delegate · 12 records · 41.2 MiB
   git          ok    available · worktree: true usable
   launcher     ok    /usr/bin/node /usr/lib/pi/cli.js · child runs in --mode json
